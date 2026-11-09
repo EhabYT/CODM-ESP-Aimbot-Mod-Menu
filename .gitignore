@@ -1,0 +1,24 @@
+# Gradle / Android build output
+.gradle/
+build/
+app/build/
+local.properties
+*.iml
+
+# Packaged binaries
+*.apk
+*.xapk
+*.idsig
+*.apks
+
+# Native build products
+*.so
+*.o
+*.d
+
+# Signing material
+*.jks
+*.keystore
+
+# Decoded game workspace (multi-GB)
+inject_work/
