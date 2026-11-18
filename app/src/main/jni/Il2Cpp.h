@@ -123,31 +123,33 @@ struct Il2CppArrayBounds
     il2cpp_array_lower_bound_t lower_bound;
 };
 
+// NOTE: nothing in this codebase dereferences this struct (it is only held
+// as a pointer inside VirtualInvokeData / Il2CppRGCTXData). The layout below
+// mirrors the proven 88-byte runtime MethodInfo of the 1.0.57 build - see
+// Il2CppMethodInfoRaw in Il2CppDirect.h for the disassembly evidence.
 struct MethodInfo
 {
-    Il2CppMethodPointer methodPointer;
-    void* invoker_method;
-    const char* name;
-    Il2CppClass *declaring_type;
-    const Il2CppType *return_type;
-    const void* parameters;
+    Il2CppMethodPointer methodPointer;      // +0
+    void* invoker_method;               // +8
+    const char* name;                   // +16
+    Il2CppClass *declaring_type;        // +24
+    const Il2CppType *return_type;      // +32
+    const void* parameters;             // +40
     union
     {
+        const void* methodDefinition;   // +48
         const Il2CppRGCTXData* rgctx_data;
-        const void* methodDefinition;
     };
-    union
-    {
-        const void* genericMethod;
-        const void* genericContainer;
-    };
-    int32_t customAttributeIndex;
-    uint32_t token;
-    uint16_t flags;
-    uint16_t iflags;
-    uint16_t slot;
-    uint8_t parameters_count;
-    uint8_t bitflags;
+    const void* genericMethod;          // +56
+    const void* auxRef;                 // +64 (see Il2CppMethodInfoRaw)
+    uint16_t auxFlags;                  // +72
+    uint16_t reserved;                  // +74
+    uint32_t token;                     // +76
+    uint16_t flags;                     // +80
+    uint16_t iflags;                    // +82
+    uint16_t slot;                      // +84
+    uint8_t parameters_count;           // +86
+    uint8_t bitflags;                   // +87
 };
 
 template<typename T> struct Il2CppArray {
@@ -263,13 +265,39 @@ template<typename K, typename V> struct Il2CppDictionary {
 template<typename K, typename V>
 using Dictionary = Il2CppDictionary<K, V>;
 
-void Il2CppAttach(const char *name = "libil2cpp.so");
+// Resolves the il2cpp C API from one library. Returns true when every symbol
+// the ESP/aim path needs was found.
+bool Il2CppAttach(const char *name);
+
+// Tries a list of candidate libraries in order (the 1.0.57 build of CODM does
+// not ship libil2cpp.so: the runtime is linked into libunity.so).
+bool Il2CppAttachAny(const char *const *candidates, int count);
+
+// True once the il2cpp API was resolved.
+bool Il2CppReady();
+
+// Attaches the *calling* thread to the il2cpp runtime. Every managed call
+// (get_LocalPawn, Camera.get_main, ...) needs an attached thread; without it
+// the runtime has no thread context and the call returns garbage.
+void Il2CppEnsureAttached();
+
+// Name of the library the API was taken from (for the log / status line).
+const char *Il2CppLibraryName();
+
+// Overrides the reported host (used when the runtime is reached directly).
+void Il2CppSetLibraryName(const char *name);
+
+// Overrides the reported host (used when the runtime is reached directly).
+void Il2CppSetLibraryName(const char *name);
+
 void *Il2CppGetImageByName(const char *image);
 void *Il2CppGetClassType(const char *image, const char *namespaze, const char *clazz);
 void *Il2CppCreateClassInstance(const char *image, const char *namespaze, const char *clazz);
 void* Il2CppCreateArray(const char *image, const char *namespaze, const char *clazz, size_t length);
 
 void Il2CppGetStaticFieldValue(const char *image, const char *namespaze, const char *clazz, const char *name, void *output);
+void *Il2CppGetStaticFieldHandle(const char *image, const char *namespaze, const char *clazz, const char *name);
+void Il2CppReadStaticField(void *field, void *output);
 void Il2CppSetStaticFieldValue(const char *image, const char *namespaze, const char *clazz, const char *name, void* value);
 
 void *Il2CppGetMethodOffset(const char *image, const char *namespaze, const char *clazz, const char *name, int argsCount = 0);

@@ -34,7 +34,7 @@ bool pvm(void *address, void *buffer, size_t size, bool write = false) {
     }
 
     ssize_t bytes = process_v(target_pid, local, 1, remote, 1, 0, write);
-    return bytes == size;
+    return bytes == (ssize_t) size;
 }
 
 void Tools::Hook(void *target, void *replace, void **backup) {
@@ -74,11 +74,91 @@ bool Tools::PVM_WriteAddr(void *addr, void *buffer, size_t length) {
     return pvm(addr, buffer, length, true);
 }
 
+namespace {
+    struct MappedRange {
+        uintptr_t start;
+        uintptr_t end;
+    };
+
+    // Readable mappings of this process, refreshed at most twice a second. Checking a
+    // pointer against this table replaces one write() syscall per probe with a binary
+    // search, which matters when the draw loop validates every pawn every frame.
+    std::vector<MappedRange> g_readableMaps;
+    uint64_t g_readableMapsStamp = 0;
+    pthread_mutex_t g_readableMapsLock = PTHREAD_MUTEX_INITIALIZER;
+
+    void RefreshReadableMaps() {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint64_t now = (uint64_t) ts.tv_sec * 1000ULL + (uint64_t) ts.tv_nsec / 1000000ULL;
+
+        pthread_mutex_lock(&g_readableMapsLock);
+        if (!g_readableMaps.empty() && now - g_readableMapsStamp < 500) {
+            pthread_mutex_unlock(&g_readableMapsLock);
+            return;
+        }
+
+        g_readableMaps.clear();
+
+        FILE *f = fopen("/proc/self/maps", "r");
+        if (f) {
+            char line[512];
+            while (fgets(line, sizeof line, f)) {
+                uintptr_t start = 0, end = 0;
+                char perms[5] = {0};
+                if (sscanf(line, "%" PRIXPTR "-%" PRIXPTR " %4s", &start, &end, perms) == 3 &&
+                    perms[0] == 'r' && end > start) {
+                    g_readableMaps.push_back({start, end});
+                }
+            }
+            fclose(f);
+        }
+
+        g_readableMapsStamp = now;
+        pthread_mutex_unlock(&g_readableMapsLock);
+    }
+
+    bool IsReadableAddress(uintptr_t addr) {
+        // Low canonical addresses are never mapped in an Android process.
+        if (addr < 0x10000)
+            return false;
+
+        RefreshReadableMaps();
+
+        bool readable = false;
+        pthread_mutex_lock(&g_readableMapsLock);
+        // /proc/self/maps is emitted in ascending address order, so the table is
+        // already sorted and a binary search finds the containing range directly.
+        size_t lo = 0, hi = g_readableMaps.size();
+        while (lo < hi) {
+            size_t mid = (lo + hi) / 2;
+            if (addr < g_readableMaps[mid].start) {
+                hi = mid;
+            } else if (addr >= g_readableMaps[mid].end) {
+                lo = mid + 1;
+            } else {
+                readable = true;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_readableMapsLock);
+        return readable;
+    }
+}
+
 bool Tools::IsPtrValid(void *addr) {
+    uintptr_t a = (uintptr_t) addr;
+    if (IsReadableAddress(a))
+        return true;
+
+    // Fall back to the kernel probe when no mapping table is available yet, so the
+    // check still reports EFAULT instead of dereferencing unmapped memory.
     static int fd = -1;
     if (fd == -1) {
         fd = open("/dev/random", O_WRONLY);
     }
+    if (fd == -1)
+        return false;
     return write(fd, addr, 4) >= 0;
 }
 
@@ -159,7 +239,11 @@ uintptr_t Tools::FindPattern(const char *lib, const char *pattern) {
             if (!firstMatch) {
                 firstMatch = pCur;
             }
-            curPat += (*(uint16_t *) curPat == (uint16_t) '\?\?' || *(uint8_t *) curPat != (uint8_t) '\?') ? 2 : 1;
+            // A wildcard is one '?' or the pair "??". The pair is compared byte
+            // by byte: a multi character constant ('??') is an int with an
+            // implementation defined value.
+            const bool wildcardPair = (curPat[0] == (uint8_t) '?' && curPat[1] == (uint8_t) '?');
+            curPat += (wildcardPair || *(uint8_t *) curPat != (uint8_t) '\?') ? 2 : 1;
             if (!*curPat) {
                 return firstMatch;
             }

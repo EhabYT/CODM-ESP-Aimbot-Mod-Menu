@@ -49,3 +49,5 @@
 #define LOGW(...)
 #define LOGE(...)
 #endif
+
+#include "Diag.h"

@@ -22,3 +22,5 @@ local.properties
 
 # Decoded game workspace (multi-GB)
 inject_work/
+__pycache__/
+*.pyc

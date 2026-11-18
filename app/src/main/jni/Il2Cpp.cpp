@@ -3,12 +3,13 @@
 #include "Includes.h"
 #include "fake_dlfcn.h"
 
-#define LOG_TAG "Chitoge-Il2Cpp"
-
-#define IL2CPP_LOGI(...) __android_log_print(ANDROID_LOG_INFO,LOG_TAG,__VA_ARGS__)
-#define IL2CPP_LOGD(...) __android_log_print(ANDROID_LOG_DEBUG,LOG_TAG,__VA_ARGS__)
-#define IL2CPP_LOGW(...) __android_log_print(ANDROID_LOG_WARN,LOG_TAG,__VA_ARGS__)
-#define IL2CPP_LOGE(...) __android_log_print(ANDROID_LOG_ERROR,LOG_TAG,__VA_ARGS__)
+// The log tag of this translation unit comes from Includes.h; the four macros
+// below write under their own tag so the resolver lines can be filtered on
+// their own.
+#define IL2CPP_LOGI(...) __android_log_print(ANDROID_LOG_INFO,"Chitoge-Il2Cpp",__VA_ARGS__)
+#define IL2CPP_LOGD(...) __android_log_print(ANDROID_LOG_DEBUG,"Chitoge-Il2Cpp",__VA_ARGS__)
+#define IL2CPP_LOGW(...) __android_log_print(ANDROID_LOG_WARN,"Chitoge-Il2Cpp",__VA_ARGS__)
+#define IL2CPP_LOGE(...) __android_log_print(ANDROID_LOG_ERROR,"Chitoge-Il2Cpp",__VA_ARGS__)
 // =========================================================================== //
 namespace {
     const void *(*il2cpp_assembly_get_image)(const void *assembly);
@@ -30,16 +31,17 @@ namespace {
     void* (*il2cpp_class_get_methods)(void *klass, void* *iter);
     const char* (*il2cpp_method_get_name)(void *method);
     void *(*il2cpp_object_new)(void *klass);
+    void *(*il2cpp_thread_attach)(void *domain);
+    void (*il2cpp_thread_detach)(void *thread);
+    void *(*il2cpp_thread_current)();
+
+    bool g_apiReady = false;
+    char g_libUsed[96] = {0};
 }
 // =========================================================================== //
-void Il2CppAttach(const char *name)
-{
-    void *handle = dlopen_ex(name, 0);
-    while (!handle) {
-        handle = dlopen_ex(name, 0);
-        sleep(1);
-    }
-
+// Every symbol the ESP/aim path needs. A library that lacks one of them is
+// not the il2cpp host and is skipped.
+static bool il2cppResolveFrom(void *handle) {
     il2cpp_assembly_get_image = (const void *(*)(const void *)) dlsym_ex(handle, "il2cpp_assembly_get_image");
     il2cpp_domain_get = (void *(*)()) dlsym_ex(handle, "il2cpp_domain_get");
     il2cpp_domain_get_assemblies = (void **(*)(const void* , size_t*)) dlsym_ex(handle, "il2cpp_domain_get_assemblies");
@@ -50,17 +52,119 @@ void Il2CppAttach(const char *name)
     il2cpp_field_get_offset = (size_t (*)(void *)) dlsym_ex(handle, "il2cpp_field_get_offset");
     il2cpp_field_static_get_value = (void (*)(void*, void *)) dlsym_ex(handle, "il2cpp_field_static_get_value");
     il2cpp_field_static_set_value = (void (*)(void*, void *)) dlsym_ex(handle, "il2cpp_field_static_set_value");
-    il2cpp_array_new = (void *(*)(void*, size_t)) dlsym_ex(handle, "il2cpp_array_new");
+    il2cpp_array_new = (void *(*)(void *, size_t)) dlsym_ex(handle, "il2cpp_array_new");
     il2cpp_string_chars = (uint16_t *(*)(void*)) dlsym_ex(handle, "il2cpp_string_chars");
     il2cpp_string_new = (Il2CppString *(*)(const char *)) dlsym_ex(handle, "il2cpp_string_new");
-    il2cpp_string_new_utf16 = (Il2CppString *(*)(const wchar_t *, int32_t)) dlsym_ex(handle, "il2cpp_string_new");
+    il2cpp_string_new_utf16 = (Il2CppString *(*)(const wchar_t *, int32_t)) dlsym_ex(handle, "il2cpp_string_new_utf16");
     il2cpp_type_get_name = (char *(*)(void *)) dlsym_ex(handle, "il2cpp_type_get_name");
     il2cpp_method_get_param = (void *(*)(void *, uint32_t)) dlsym_ex(handle, "il2cpp_method_get_param");
     il2cpp_class_get_methods = (void *(*)(void *, void **)) dlsym_ex(handle, "il2cpp_class_get_methods");
     il2cpp_method_get_name = (const char *(*)(void *)) dlsym_ex(handle, "il2cpp_method_get_name");
     il2cpp_object_new = (void *(*)(void *)) dlsym_ex(handle, "il2cpp_object_new");
 
-    dlclose_ex(handle);
+    // Optional, but without them the runtime cannot be used from a thread it
+    // does not know yet (the overlay draw thread and the aim worker).
+    il2cpp_thread_attach = (void *(*)(void *)) dlsym_ex(handle, "il2cpp_thread_attach");
+    il2cpp_thread_detach = (void (*)(void *)) dlsym_ex(handle, "il2cpp_thread_detach");
+    il2cpp_thread_current = (void *(*)()) dlsym_ex(handle, "il2cpp_thread_current");
+
+    return il2cpp_assembly_get_image && il2cpp_domain_get && il2cpp_domain_get_assemblies &&
+           il2cpp_image_get_name && il2cpp_class_from_name && il2cpp_class_get_field_from_name &&
+           il2cpp_class_get_method_from_name && il2cpp_field_get_offset &&
+           il2cpp_field_static_get_value;
+}
+// =========================================================================== //
+bool Il2CppAttach(const char *name)
+{
+    // Stage/sub updates (see Diag.h) mark where this call is: 0 = first
+    // dlopen attempt, 1..N = waiting between retries, 1000+N = a retry in
+    // flight, 100 = dlsym resolution in progress.
+    g_diagStage = 6;
+    g_diagSub = 0;
+    void *handle = dlopen_ex(name, 0);
+    if (handle) {
+        g_diagSub = 100;
+        if (il2cppResolveFrom(handle)) {
+            snprintf(g_libUsed, sizeof g_libUsed, "%s", name);
+            g_apiReady = true;
+            IL2CPP_LOGI("attach: %s provides the il2cpp API (thread_attach=%p)", name,
+                        (void *) il2cpp_thread_attach);
+            dlclose_ex(handle);
+            return true;
+        }
+        IL2CPP_LOGD("attach: %s loaded but the file has no il2cpp exports", name);
+        dlclose_ex(handle);
+    } else {
+        IL2CPP_LOGD("attach: %s not loadable yet", name);
+    }
+
+    // Second try with the system loader. The game ships a protector that can
+    // rebuild the in-memory symbol table, so a symbol that is missing from
+    // the file on disk can still be resolvable through the real linker.
+    void *sys = ::dlopen(name, RTLD_NOW);
+    if (sys) {
+        void *probe = ::dlsym(sys, "il2cpp_domain_get");
+        IL2CPP_LOGD("attach: system loader %s -> il2cpp_domain_get=%p", name, probe);
+        if (probe) {
+            il2cpp_assembly_get_image = (const void *(*)(const void *)) ::dlsym(sys, "il2cpp_assembly_get_image");
+            il2cpp_domain_get = (void *(*)()) ::dlsym(sys, "il2cpp_domain_get");
+            il2cpp_domain_get_assemblies = (void **(*)(const void*, size_t*)) ::dlsym(sys, "il2cpp_domain_get_assemblies");
+            il2cpp_image_get_name = (const char *(*)(void *)) ::dlsym(sys, "il2cpp_image_get_name");
+            il2cpp_class_from_name = (void* (*)(const void*, const char*, const char *)) ::dlsym(sys, "il2cpp_class_from_name");
+            il2cpp_class_get_field_from_name = (void* (*)(void*, const char *)) ::dlsym(sys, "il2cpp_class_get_field_from_name");
+            il2cpp_class_get_method_from_name = (void* (*)(void*, const char*, int)) ::dlsym(sys, "il2cpp_class_get_method_from_name");
+            il2cpp_field_get_offset = (size_t (*)(void *)) ::dlsym(sys, "il2cpp_field_get_offset");
+            il2cpp_field_static_get_value = (void (*)(void*, void *)) ::dlsym(sys, "il2cpp_field_static_get_value");
+            il2cpp_field_static_set_value = (void (*)(void*, void *)) ::dlsym(sys, "il2cpp_field_static_set_value");
+            il2cpp_array_new = (void *(*)(void *, size_t)) ::dlsym(sys, "il2cpp_array_new");
+            il2cpp_string_chars = (uint16_t *(*)(void*)) ::dlsym(sys, "il2cpp_string_chars");
+            il2cpp_string_new = (Il2CppString *(*)(const char *)) ::dlsym(sys, "il2cpp_string_new");
+            il2cpp_string_new_utf16 = (Il2CppString *(*)(const wchar_t *, int32_t)) ::dlsym(sys, "il2cpp_string_new_utf16");
+            il2cpp_type_get_name = (char *(*)(void *)) ::dlsym(sys, "il2cpp_type_get_name");
+            il2cpp_method_get_param = (void *(*)(void *, uint32_t)) ::dlsym(sys, "il2cpp_method_get_param");
+            il2cpp_class_get_methods = (void *(*)(void *, void **)) ::dlsym(sys, "il2cpp_class_get_methods");
+            il2cpp_method_get_name = (const char *(*)(void *)) ::dlsym(sys, "il2cpp_method_get_name");
+            il2cpp_object_new = (void *(*)(void *)) ::dlsym(sys, "il2cpp_object_new");
+            il2cpp_thread_attach = (void *(*)(void *)) ::dlsym(sys, "il2cpp_thread_attach");
+            il2cpp_thread_detach = (void (*)(void *)) ::dlsym(sys, "il2cpp_thread_detach");
+            if (il2cpp_domain_get && il2cpp_domain_get_assemblies && il2cpp_class_from_name) {
+                snprintf(g_libUsed, sizeof g_libUsed, "%s(system)", name);
+                g_apiReady = true;
+                IL2CPP_LOGI("attach: %s provides the il2cpp API through the system loader", name);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+// =========================================================================== //
+bool Il2CppAttachAny(const char *const *candidates, int count) {
+    if (g_apiReady)
+        return true;
+    for (int i = 0; i < count; i++) {
+        if (Il2CppAttach(candidates[i]))
+            return true;
+    }
+    return false;
+}
+// =========================================================================== //
+bool Il2CppReady() { return g_apiReady; }
+// =========================================================================== //
+const char *Il2CppLibraryName() { return g_libUsed[0] ? g_libUsed : "none"; }
+// =========================================================================== //
+void Il2CppSetLibraryName(const char *name) { snprintf(g_libUsed, sizeof g_libUsed, "%s", name); }
+// =========================================================================== //
+void Il2CppEnsureAttached() {
+    // One attach per thread: the JNI draw callback runs on the service UI
+    // thread and the aimbot on its own worker, and neither is known to the
+    // il2cpp runtime.
+    static thread_local bool attached = false;
+    if (attached || !il2cpp_thread_attach)
+        return;
+    void *t = il2cpp_thread_attach(0);
+    attached = (t != 0);
+    if (attached)
+        IL2CPP_LOGD("thread attached to the il2cpp domain");
 }
 // =========================================================================== //
 typedef unsigned short UTF16;
@@ -138,9 +242,18 @@ Il2CppString *Il2CppString::Create(const wchar_t *s, int len)
 }
 // =========================================================================== //
 void *Il2CppGetImageByName(const char *image) {
+    // The assembly list is scanned on every lookup; this helper is called from the
+    // per-frame draw path, so a resolved image pointer is memoized for the process
+    // lifetime (images are never unloaded once il2cpp has published them).
+    static std::map<std::string, void *> cache;
+
+    auto it = cache.find(image);
+    if (it != cache.end())
+        return it->second;
+
     size_t size;
     void **assemblies = il2cpp_domain_get_assemblies(il2cpp_domain_get(), &size);
-    for(int i = 0; i < size; ++i)
+    for (size_t i = 0; i < size; ++i)
     {
         void *img = (void *)il2cpp_assembly_get_image(assemblies[i]);
 
@@ -148,6 +261,7 @@ void *Il2CppGetImageByName(const char *image) {
 
         if(strcmp(img_name, image) == 0)
         {
+            cache[image] = img;
             return img;
         }
     }
@@ -237,6 +351,38 @@ void Il2CppGetStaticFieldValue(const char *image, const char *namespaze, const c
     }
 
     il2cpp_field_static_get_value(field, output);
+}
+// ================================================================================================================ //
+void *Il2CppGetStaticFieldHandle(const char *image, const char *namespaze, const char *clazz, const char *name) {
+    // Resolving the FieldInfo* costs an image scan plus a class/field walk; callers
+    // that read the same static field every frame resolve it once and reuse it.
+    static std::map<std::string, void *> cache;
+
+    std::string key = std::string(image) + "|" + namespaze + "|" + clazz + "|" + name;
+
+    auto it = cache.find(key);
+    if (it != cache.end())
+        return it->second;
+
+    void *klass = Il2CppGetClassType(image, namespaze, clazz);
+    if (!klass) {
+        IL2CPP_LOGE("Can't find class %s for field %s!", clazz, name);
+        return 0;
+    }
+
+    void *field = il2cpp_class_get_field_from_name(klass, name);
+    if (!field) {
+        IL2CPP_LOGE("Can't find field %s in class %s!", name, clazz);
+        return 0;
+    }
+
+    cache[key] = field;
+    return field;
+}
+// ================================================================================================================ //
+void Il2CppReadStaticField(void *field, void *output) {
+    if (field)
+        il2cpp_field_static_get_value(field, output);
 }
 // ================================================================================================================ //
 void Il2CppSetStaticFieldValue(const char *image, const char *namespaze, const char *clazz, const char *name, void* value) {

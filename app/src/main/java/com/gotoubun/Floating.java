@@ -10,15 +10,21 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.ColorFilter;
+import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.PixelFormat;
 import android.graphics.Point;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.LayerDrawable;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Message;
 import android.util.Base64;
+import android.util.Log;
 import android.util.TypedValue;
 import android.view.Display;
 import android.view.Gravity;
@@ -27,8 +33,10 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.CompoundButton;
 import android.widget.EditText;
+import android.widget.HorizontalScrollView;
 import android.text.InputFilter;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -43,6 +51,9 @@ import android.widget.TextView;
 
 import android.view.ViewConfiguration;
 import android.widget.Toast;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.util.Date;
 import java.util.Map;
 
 public class Floating extends Service {
@@ -54,6 +65,10 @@ public class Floating extends Service {
     WindowManager windowManager;
 
     int screenWidth, screenHeight, type, screenDpi;
+    TextView statusLine;
+    TextView memoryLine;
+    TextView memPathLine;
+    long lastStatusUpdate = 0;
     float density;
 
 
@@ -66,9 +81,15 @@ public class Floating extends Service {
 
     SharedPreferences configPrefs;
 
-    String[] listTab = new String[]{"🔑 Activation", "👁️ Visuals", "🎯 Aim", "⚙️ Settings"};
+    String[] listTab = new String[]{"Key", "ESP", "Colors", "AIM", "Memory", "Settings"};
     LinearLayout[] pageLayouts = new LinearLayout[listTab.length];
+    // Single shared ScrollView for every page (see CreateLayout: four stacked
+    // ScrollViews each claimed a quarter of the panel).
+    ScrollView pageScroll;
     int lastSelectedPage = 0;
+    // Height of the title bar + tab strip + divider. The panel grows with the
+    // content of the selected page up to a cap, like the reference menu.
+    int chromeHeight = 0;
     RelativeLayout[] tabButtons;
     int accentColor = Color.parseColor("#FFFFC800");
     // One-time hint so the minimize affordance is discoverable.
@@ -81,7 +102,15 @@ public class Floating extends Service {
 	
     
     long sleepTime = 1000 / 60;   // ESP canvas refresh (~60 FPS)
-    long uiSleepTime = 500;       // screen-size watcher + title shuffle
+    // True while at least one ESP feature is on: only then does the overlay
+    // need the full frame rate.
+    volatile boolean espActive = false;
+    // True while only the FOV ring is drawn. The ring is static geometry, so it
+    // needs one refresh per second, not the ESP frame rate.
+    volatile boolean ringActive = false;
+    // True while the panel itself is on screen.
+    volatile boolean menuVisible = false;
+    long uiSleepTime = 1000;       // screen-size watcher + title shuffle
     long lastTitleShuffle = 0;
 	TextView textTitle;
 
@@ -95,9 +124,19 @@ public class Floating extends Service {
 	//private native void onSendConfig(String s, long v);
 	
    private native void onSendConfig(String s, String v);
+    // Live state of the native side (il2cpp host / ready flag / enemies drawn).
+    private native String Status();
+    // Multi-line resolver state and the full text report for the Memory page.
+    private native String MemoryStatus();
+    private native String Report();
+    // Truncates the crash record through the native descriptor.
+    private native boolean ClearLog();
 //public static native void DrawOn(ESPView espView, Canvas canvas);
 	
     public static native void onCanvasDraw(Canvas canvas, int w, int h, float d);
+    // Pushes the real display size to the native side. The aim worker needs
+    // the screen centre for the FOV test even when the overlay never draws.
+    public static native void setScreenSize(int w, int h);
     
 	
 	//ESPView canvasLayout;
@@ -126,8 +165,14 @@ public class Floating extends Service {
         canvasLayoutParams.y = 0;
         windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
 		canvasLayout = new CanvasView(this);
+		// Attribution: a SI_KERNEL fault inside the next line is otherwise
+		// indistinguishable from a game-side crash (no Java frame survives it).
+		Log.i("PMods", "addView canvas begin");
 		windowManager.addView(canvasLayout, canvasLayoutParams);
-		
+		Log.i("PMods", "addView canvas done");
+		// The saved configuration was pushed before the canvas existed; apply
+		// its visibility now instead of leaving an empty full-screen layer up.
+		refreshOverlayVisibility();
     }
 	private int getNavigationBarHeight() {
         boolean hasMenuKey = ViewConfiguration.get(this).hasPermanentMenuKey();
@@ -161,6 +206,8 @@ public class Floating extends Service {
             SharedPreferences.Editor configEditor = configPrefs.edit();
             configEditor.putString(s, v.toString());
             configEditor.apply();
+            // After the value was stored: the refresh reads the saved state.
+            refreshEspActive();
         } catch (Exception ex) {
             ex.printStackTrace();
         }
@@ -215,7 +262,20 @@ public class Floating extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        // This service lives inside the game process: an exception escaping
+        // here is uncaught and Android kills the whole game - the observed
+        // "game closes the moment it opens" case (its ServiceRecord was logged
+        // with crashCount=1). Contain every failure and tear the menu down
+        // instead of taking the game process with it.
+        try {
+            buildMenu();
+        } catch (Throwable t) {
+            Log.e("PMods", "Floating.onCreate failed: " + t);
+            stopSelf();
+        }
+    }
 
+    private void buildMenu() {
         // Guard: without SYSTEM_ALERT_WINDOW the addView() calls below throw
         // WindowManager.BadTokenException and kill the whole game process.
         if (Build.VERSION.SDK_INT >= 23 && !android.provider.Settings.canDrawOverlays(this)) {
@@ -242,6 +302,13 @@ public class Floating extends Service {
             screenHeight = screenSize.y;
             screenDpi = getResources().getDisplayMetrics().densityDpi;
             density = getResources().getDisplayMetrics().density;
+            // The aim worker runs even when nothing is drawn. It must not fall
+            // back to a (0,0) screen centre, which would reject every target
+            // outside a tiny circle at the top-left corner.
+            try {
+                setScreenSize(screenWidth, screenHeight);
+            } catch (Throwable ignored) {
+            }
             // Clamp the panel to the screen so it never exceeds display bounds.
             layoutWidth = Math.min(convertSizeToDp(400), screenWidth - convertSizeToDp(16));
             layoutHeight = Math.min(convertSizeToDp(260), screenHeight - convertSizeToDp(96));
@@ -262,64 +329,88 @@ public class Floating extends Service {
             mUpdateCanvas.start();
             if (!sHintShown) {
                 sHintShown = true;
-                Toast.makeText(this, "Menu open - tap the ▾ button (or the title) to minimize", Toast.LENGTH_LONG).show();
+                Toast.makeText(this, "Menu open - tap the arrow button (or the title) to minimize", Toast.LENGTH_LONG).show();
             }
         }
 	
 
     void AddFeatures() {
-        // ----- Page 0: Player Visual -----
-        AddHeader(1, "👁️ ESP VISUALS");
-        AddSwitch(1, "📍 Snaplines", getSavedBool("ESP::LINE", false), new CompoundButton.OnCheckedChangeListener() {
+        // ----- Page 1: ESP -----
+        AddHeader(1, "ESP VISUALS");
+
+        // Master switch: every ESP feature below is behind it.
+        AddSwitch(1, "Enable Esp", getSavedBool("ESP::ENABLE", true), new CompoundButton.OnCheckedChangeListener() {
+                @Override
+                public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                    UpdateConfiguration("ESP::ENABLE", isChecked ? 1 : 0);
+                }
+            });
+
+        // 360 alert: an enemy inside the proximity radius is announced.
+        AddSwitch(1, "360 Alert", getSavedBool("ESP::ALERT", false), new CompoundButton.OnCheckedChangeListener() {
+                @Override
+                public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                    UpdateConfiguration("ESP::ALERT", isChecked ? 1 : 0);
+                }
+            });
+
+        // Team id next to the name.
+        AddSwitch(1, "Team ID", getSavedBool("ESP::TEAMID", false), new CompoundButton.OnCheckedChangeListener() {
+                @Override
+                public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                    UpdateConfiguration("ESP::TEAMID", isChecked ? 1 : 0);
+                }
+            });
+        AddSwitch(1, "Snaplines", getSavedBool("ESP::LINE", false), new CompoundButton.OnCheckedChangeListener() {
                 @Override
                 public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
                     UpdateConfiguration("ESP::LINE", isChecked ? 1 : 0);
                 }
             });
 
-        AddSwitch(1, "📦 Box ESP", getSavedBool("ESP::BOX", false), new CompoundButton.OnCheckedChangeListener() {
+        AddSwitch(1, "Box ESP", getSavedBool("ESP::BOX", false), new CompoundButton.OnCheckedChangeListener() {
                 @Override
                 public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
                     UpdateConfiguration("ESP::BOX", isChecked ? 1 : 0);
                 }
             });
 
-        AddSwitch(1, "❤️ Health Bar", getSavedBool("ESP::HEALTH", false), new CompoundButton.OnCheckedChangeListener() {
+        AddSwitch(1, "Health Bar", getSavedBool("ESP::HEALTH", false), new CompoundButton.OnCheckedChangeListener() {
                 @Override
                 public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
                     UpdateConfiguration("ESP::HEALTH", isChecked ? 1 : 0);
                 }
             });
 
-        AddSwitch(1, "📛 Name & Team ESP", getSavedBool("ESP::NAME", false), new CompoundButton.OnCheckedChangeListener() {
+        AddSwitch(1, "Name & Team ESP", getSavedBool("ESP::NAME", false), new CompoundButton.OnCheckedChangeListener() {
                 @Override
                 public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
                     UpdateConfiguration("ESP::NAME", isChecked ? 1 : 0);
                 }
             });
 
-        AddSwitch(1, "📏 Distance Display", getSavedBool("ESP::DISTANCE", false), new CompoundButton.OnCheckedChangeListener() {
+        AddSwitch(1, "Distance Display", getSavedBool("ESP::DISTANCE", false), new CompoundButton.OnCheckedChangeListener() {
                 @Override
                 public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
                     UpdateConfiguration("ESP::DISTANCE", isChecked ? 1 : 0);
                 }
             });
 
-        AddSwitch(1, "🦴 Skeleton ESP", getSavedBool("ESP::SKEL", false), new CompoundButton.OnCheckedChangeListener() {
+        AddSwitch(1, "Skeleton ESP", getSavedBool("ESP::SKEL", false), new CompoundButton.OnCheckedChangeListener() {
                 @Override
                 public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
                     UpdateConfiguration("ESP::SKEL", isChecked ? 1 : 0);
                 }
             });
 
-        AddSwitch(1, "⚠️ Proximity Warning", getSavedBool("ESP::PROX", false), new CompoundButton.OnCheckedChangeListener() {
+        AddSwitch(1, "Proximity Warning", getSavedBool("ESP::PROX", false), new CompoundButton.OnCheckedChangeListener() {
                 @Override
                 public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
                     UpdateConfiguration("ESP::PROX", isChecked ? 1 : 0);
                 }
             });
 
-        AddSeekbar(1, "⚠️ Proximity Radius", 10, 200, getSavedInt("ESP::PROXRAD", 50), "", "m", new SeekBar.OnSeekBarChangeListener() {
+        AddSeekbar(1, "Proximity Radius", 10, 200, getSavedInt("ESP::PROXRAD", 50), "", "m", new SeekBar.OnSeekBarChangeListener() {
                 @Override
                 public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
                     UpdateConfiguration("ESP::PROXRAD", progress);
@@ -334,23 +425,274 @@ public class Floating extends Service {
                 }
             });
 
+        AddSeekbar(1, "Draw Range", 50, 400, getSavedInt("ESP::MAXDIST", 250), "", "m", new SeekBar.OnSeekBarChangeListener() {
+                @Override
+                public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                    UpdateConfiguration("ESP::MAXDIST", progress);
+                }
+
+                @Override
+                public void onStartTrackingTouch(SeekBar seekBar) {
+                }
+
+                @Override
+                public void onStopTrackingTouch(SeekBar seekBar) {
+                }
+            });
+
+        AddSwitch(1, "Corner Box", getSavedBool("ESP::CORNERS", false), new CompoundButton.OnCheckedChangeListener() {
+                @Override
+                public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                    UpdateConfiguration("ESP::CORNERS", isChecked ? 1 : 0);
+                }
+            });
+
+        AddSeekbar(1, "Box Thickness", 1, 5, getSavedInt("ESP::THICK", 2), "", "", new SeekBar.OnSeekBarChangeListener() {
+                @Override
+                public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                    UpdateConfiguration("ESP::THICK", progress);
+                }
+
+                @Override
+                public void onStartTrackingTouch(SeekBar seekBar) {
+                }
+
+                @Override
+                public void onStopTrackingTouch(SeekBar seekBar) {
+                }
+            });
+
+        AddSeekbar(1, "Text Size", 6, 14, getSavedInt("ESP::TEXTSIZE", 8), "", "", new SeekBar.OnSeekBarChangeListener() {
+                @Override
+                public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                    UpdateConfiguration("ESP::TEXTSIZE", progress);
+                }
+
+                @Override
+                public void onStartTrackingTouch(SeekBar seekBar) {
+                }
+
+                @Override
+                public void onStopTrackingTouch(SeekBar seekBar) {
+                }
+            });
+
+        AddText(1, "Snapline Start :", 12, Typeface.BOLD, "#FF9A9AA5");
+        AddRadioButton(1, new String[]{"Top", "Middle", "Bottom"}, getSavedInt("ESP::LINESTART", 0), new RadioGroup.OnCheckedChangeListener() {
+                @Override
+                public void onCheckedChanged(RadioGroup group, int checkedId) {
+                    UpdateConfiguration("ESP::LINESTART", checkedId);
+                }
+            });
+
+        // ----- Page 2: Colors -----
+        AddHeader(2, "COLORS");
+        // ----- Accent color (theme) -----
+        AddText(2, "Accent Color :", 12, Typeface.BOLD, "#FF9A9AA5");
+        final String[] accentNames = new String[]{"YELLOW", "GOLD", "CYAN", "ROSE"};
+        final String[] accentHexes = new String[]{"#FFFFC800", "#FFFFD24A", "#FF4ADEDE", "#FFFF5C7A"};
+        final Button accentBtn = MakeButton(null, "#FFF2F2F5", "#FF262A34", 10.f);
+        accentBtn.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        final Runnable renderAccent = new Runnable() {
+                @Override
+                public void run() {
+                    String cur;
+                    try {
+                        cur = configPrefs.getString("accent_hex", accentHexes[0]);
+                    } catch (Exception ex) {
+                        cur = accentHexes[0];
+                    }
+                    int idx = 0;
+                    for (int i = 0; i < accentHexes.length; i++) {
+                        if (accentHexes[i].equalsIgnoreCase(cur)) idx = i;
+                    }
+                    accentBtn.setText("ACCENT: " + accentNames[idx] + "  (tap to change)");
+                }
+            };
+        renderAccent.run();
+        accentBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    String cur;
+                    try {
+                        cur = configPrefs.getString("accent_hex", accentHexes[0]);
+                    } catch (Exception ex) {
+                        cur = accentHexes[0];
+                    }
+                    int idx = 0;
+                    for (int i = 0; i < accentHexes.length; i++) {
+                        if (accentHexes[i].equalsIgnoreCase(cur)) idx = i;
+                    }
+                    int next = (idx + 1) % accentHexes.length;
+                    SharedPreferences.Editor ae = configPrefs.edit();
+                    ae.putString("accent_hex", accentHexes[next]);
+                    ae.apply();
+                    accentColor = Color.parseColor(accentHexes[next]);
+                    // Rebuild immediately so headers/tabs/seekbars pick up the new
+                    // accent; RestartMenu keeps the user on this tab.
+                    RestartMenu();
+                    Toast.makeText(Floating.this, "Accent applied", Toast.LENGTH_SHORT).show();
+                }
+            });
+        pageLayouts[2].addView(accentBtn);
+
+        // A few ready made themes.
+        AddCenteredText(2, "TAP THE BUTTON ABOVE TO CYCLE THE ACCENT COLOUR", 8, Typeface.BOLD, "#FF5A5A66");
+
+        // ESP drawing colour: line, box and skeleton use this value natively.
+        AddText(2, "ESP Color :", 12, Typeface.BOLD, "#FF9A9AA5");
+        final String[] espColorNames = new String[]{"RED", "GREEN", "CYAN", "YELLOW", "PINK", "ORANGE", "WHITE"};
+        final String[] espColorHexes = new String[]{"#FFFF3C3C", "#FF3CFF3C", "#FF3CFFFF", "#FFFFFF3C", "#FFFFC0CB", "#FFFF7D00", "#FFFFFFFF"};
+        final Button espColorBtn = MakeButton(null, "#FFF2F2F5", "#FF262A34", 10.f);
+        espColorBtn.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        final Runnable renderEspColor = new Runnable() {
+                @Override
+                public void run() {
+                    String cur;
+                    try {
+                        cur = configPrefs.getString("esp_color_hex", espColorHexes[0]);
+                    } catch (Exception ex) {
+                        cur = espColorHexes[0];
+                    }
+                    int idx = 0;
+                    for (int i = 0; i < espColorHexes.length; i++) {
+                        if (espColorHexes[i].equalsIgnoreCase(cur)) idx = i;
+                    }
+                    espColorBtn.setText("ESP: " + espColorNames[idx] + "  (tap to change)");
+                }
+            };
+        renderEspColor.run();
+        espColorBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    String cur;
+                    try {
+                        cur = configPrefs.getString("esp_color_hex", espColorHexes[0]);
+                    } catch (Exception ex) {
+                        cur = espColorHexes[0];
+                    }
+                    int idx = 0;
+                    for (int i = 0; i < espColorHexes.length; i++) {
+                        if (espColorHexes[i].equalsIgnoreCase(cur)) idx = i;
+                    }
+                    int next = (idx + 1) % espColorHexes.length;
+                    configPrefs.edit().putString("esp_color_hex", espColorHexes[next]).apply();
+                    UpdateConfiguration("ESP::COLOR", Color.parseColor(espColorHexes[next]));
+                    renderEspColor.run();
+                    Toast.makeText(Floating.this, "ESP colour applied", Toast.LENGTH_SHORT).show();
+                }
+            });
+        pageLayouts[2].addView(espColorBtn);
+        AddCenteredText(2, "APPLIES TO LINES, BOXES AND SKELETON", 8, Typeface.BOLD, "#FF5A5A66");
+        // ----- Page 4: Memory / diagnostics -----
+        AddHeader(4, "MEMORY & DIAGNOSTICS");
+        AddCenteredText(4, "Resolved state of the native side (refreshes every 2 s)", 9, Typeface.BOLD, "#FF9A9AA5");
+        memoryLine = new TextView(this);
+        memoryLine.setGravity(Gravity.CENTER);
+        memoryLine.setTypeface(null, Typeface.BOLD);
+        memoryLine.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9.f);
+        memoryLine.setTextColor(Color.parseColor("#FF8A8F98"));
+        memoryLine.setPadding(convertSizeToDp(10), convertSizeToDp(4), convertSizeToDp(10), convertSizeToDp(4));
+        memoryLine.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        pageLayouts[4].addView(memoryLine);
+
+        // Actions on the diagnostics page: refresh the state, copy the full
+        // report, or write it next to the crash log for adb pull (no root).
+        LinearLayout memRow = new LinearLayout(this);
+        memRow.setOrientation(LinearLayout.HORIZONTAL);
+        memRow.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        memRow.setPadding(0, convertSizeToDp(6), 0, convertSizeToDp(2));
+
+        Button refreshBtn = MakeButton("REFRESH", "#FFF2F2F5", "#FF262A34", 10.f);
+        LinearLayout.LayoutParams refreshLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        refreshLp.rightMargin = convertSizeToDp(4);
+        refreshBtn.setLayoutParams(refreshLp);
+        refreshBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    updateMemoryLine();
+                    Toast.makeText(Floating.this, "State refreshed", Toast.LENGTH_SHORT).show();
+                }
+            });
+        memRow.addView(refreshBtn);
+
+        Button copyReportBtn = MakeButton("COPY", "#FFF2F2F5", "#FF262A34", 10.f);
+        LinearLayout.LayoutParams copyLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        copyLp.rightMargin = convertSizeToDp(4);
+        copyReportBtn.setLayoutParams(copyLp);
+        copyReportBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    copyToClipboard("PMods report", buildEngineReport());
+                    Toast.makeText(Floating.this, "Report copied", Toast.LENGTH_SHORT).show();
+                }
+            });
+        memRow.addView(copyReportBtn);
+
+        Button dumpReportBtn = MakeButton("DUMP", "#FFF2F2F5", "#FF262A34", 10.f);
+        dumpReportBtn.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        dumpReportBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    String path = dumpEngineReport();
+                    if (path != null) {
+                        if (memPathLine != null) memPathLine.setText("REPORT: chitoge_report.txt saved");
+                        Toast.makeText(Floating.this, "Report saved", Toast.LENGTH_SHORT).show();
+                    } else {
+                        Toast.makeText(Floating.this, "Report write failed", Toast.LENGTH_SHORT).show();
+                    }
+                }
+            });
+        memRow.addView(dumpReportBtn);
+        pageLayouts[4].addView(memRow);
+
+        memPathLine = new TextView(this);
+        memPathLine.setGravity(Gravity.CENTER);
+        memPathLine.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 8.f);
+        memPathLine.setTextColor(Color.parseColor("#FF5A5A66"));
+        memPathLine.setPadding(convertSizeToDp(10), convertSizeToDp(2), convertSizeToDp(10), convertSizeToDp(2));
+        memPathLine.setMaxLines(2);
+        memPathLine.setText("REPORT: tap DUMP to write chitoge_report.txt");
+        pageLayouts[4].addView(memPathLine);
+
+        Button clearLogBtn = MakeButton("CLEAR CRASH LOG", "#FFFF6B6B", "#FF262A34", 10.f);
+        LinearLayout.LayoutParams clearLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clearLp.topMargin = convertSizeToDp(2);
+        clearLogBtn.setLayoutParams(clearLp);
+        clearLogBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    boolean ok;
+                    try {
+                        ok = ClearLog();
+                    } catch (Throwable t) {
+                        ok = false;
+                    }
+                    Toast.makeText(Floating.this, ok ? "Crash log cleared" : "Log not open", Toast.LENGTH_SHORT).show();
+                }
+            });
+        pageLayouts[4].addView(clearLogBtn);
+
+        AddCenteredText(4, "Crash record: /sdcard/Android/data/com.activision.callofduty.shooter/files/chitoge_diag.log", 8, Typeface.BOLD, "#FF5A5A66");
+        AddCenteredText(4, "Pull report: adb pull /sdcard/Android/data/com.activision.callofduty.shooter/files/chitoge_report.txt", 8, Typeface.BOLD, "#FF5A5A66");
+        AddCenteredText(4, "Logs: adb logcat -s Chitoge:I Chitoge-Il2Cpp:I Chitoge-Il2CppDirect:I PMods:I", 8, Typeface.BOLD, "#FF5A5A66");
         // ----- Page 1: Aim Menu -----
-        AddHeader(2, "🎯 AIMBOT");
-        AddSwitch(2, "🎯 Aimbot Enable", getSavedBool("AIM::AIMBOT", false), new CompoundButton.OnCheckedChangeListener() {
+        AddHeader(3, "AIMBOT");
+        AddSwitch(3, "Aimbot Enable", getSavedBool("AIM::AIMBOT", false), new CompoundButton.OnCheckedChangeListener() {
                 @Override
                 public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
                     UpdateConfiguration("AIM::AIMBOT", isChecked ? 1 : 0);
                 }
             });
 
-        AddSwitch(2, "⭕ FOV Ring", getSavedBool("AIM::FOVRING", true), new CompoundButton.OnCheckedChangeListener() {
+        AddSwitch(3, "FOV Ring", getSavedBool("AIM::FOVRING", true), new CompoundButton.OnCheckedChangeListener() {
                 @Override
                 public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
                     UpdateConfiguration("AIM::FOVRING", isChecked ? 1 : 0);
                 }
             });
 
-        AddSeekbar(2, "⚡ Smoothness", 0, 100, getSavedInt("AIM::SMOOTH", 20), "", "%", new SeekBar.OnSeekBarChangeListener() {
+        AddSeekbar(3, "Smoothness", 0, 100, getSavedInt("AIM::SMOOTH", 20), "", "%", new SeekBar.OnSeekBarChangeListener() {
                 @Override
                 public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
                     UpdateConfiguration("AIM::SMOOTH", progress);
@@ -365,68 +707,30 @@ public class Floating extends Service {
                 }
             });
 
-        AddSwitch(2, "🚫 Visibility Check", getSavedBool("AIM::VISCHECK", false), new CompoundButton.OnCheckedChangeListener() {
+        AddSwitch(3, "Visibility Check", getSavedBool("AIM::VISCHECK", false), new CompoundButton.OnCheckedChangeListener() {
                 @Override
                 public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
                     UpdateConfiguration("AIM::VISCHECK", isChecked ? 1 : 0);
                 }
             });
 
-        // Aim key: cycles through bind options (UI-level; engine trigger modes stay in Trigger Mode).
-        final String[] aimKeyOptions = new String[]{"RMB", "LSHIFT", "CAPSLOCK", "ALWAYS"};
-        final TextView aimKeyLabel = new TextView(this);
-        aimKeyLabel.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.f);
-        aimKeyLabel.setTextColor(Color.parseColor("#FF9A9AA5"));
-        aimKeyLabel.setPadding(convertSizeToDp(10), convertSizeToDp(6), convertSizeToDp(10), convertSizeToDp(2));
-        pageLayouts[2].addView(aimKeyLabel);
-
-        final Button aimKeyBtn = new Button(this);
-        aimKeyBtn.setTextColor(Color.parseColor("#FFF2F2F5"));
-        aimKeyBtn.setTypeface(null, Typeface.BOLD);
-        aimKeyBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.f);
-        GradientDrawable aimKeyBg = new GradientDrawable();
-        aimKeyBg.setColor(Color.parseColor("#FF262A34"));
-        aimKeyBg.setCornerRadius(convertSizeToDp(8));
-        aimKeyBtn.setBackground(aimKeyBg);
-        aimKeyBtn.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        final Runnable renderAimKey = new Runnable() {
-                @Override
-                public void run() {
-                    int idx = getSavedInt("AIM::KEYBIND", 0);
-                    if (idx < 0 || idx >= aimKeyOptions.length) idx = 0;
-                    aimKeyLabel.setText("🔘 Aim Key: " + aimKeyOptions[idx]);
-                    aimKeyBtn.setText("KEY: " + aimKeyOptions[idx] + "  (tap to change)");
-                }
-            };
-        renderAimKey.run();
-        aimKeyBtn.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    int idx = getSavedInt("AIM::KEYBIND", 0) + 1;
-                    if (idx >= aimKeyOptions.length) idx = 0;
-                    UpdateConfiguration("AIM::KEYBIND", idx);
-                    renderAimKey.run();
-                }
-            });
-        pageLayouts[2].addView(aimKeyBtn);
-
-        AddText(2, "🎯 Target Bone :", 12, Typeface.BOLD, "#FF9A9AA5");
-        AddRadioButton(2, new String[]{"Head", "Chest", "Body"}, getSavedInt("AIM::LOCATION", 0), new RadioGroup.OnCheckedChangeListener() {
+        AddText(3, "Target Bone :", 12, Typeface.BOLD, "#FF9A9AA5");
+        AddRadioButton(3, new String[]{"Head", "Chest", "Body"}, getSavedInt("AIM::LOCATION", 0), new RadioGroup.OnCheckedChangeListener() {
                 @Override
                 public void onCheckedChanged(RadioGroup group, int checkedId) {
                     UpdateConfiguration("AIM::LOCATION", checkedId);
                 }
             });
 
-        AddText(2, "🎯 Target Mode :", 12, Typeface.BOLD, "#FF9A9AA5");
-        AddRadioButton(2, new String[]{"Closest To Distance", "Inside POV"}, getSavedInt("AIM::TARGET", 0), new RadioGroup.OnCheckedChangeListener() {
+        AddText(3, "Target Mode :", 12, Typeface.BOLD, "#FF9A9AA5");
+        AddRadioButton(3, new String[]{"Closest To Distance", "Inside POV"}, getSavedInt("AIM::TARGET", 0), new RadioGroup.OnCheckedChangeListener() {
                 @Override
                 public void onCheckedChanged(RadioGroup group, int checkedId) {
                     UpdateConfiguration("AIM::TARGET", checkedId);
                 }
             });
 
-        AddSeekbar(2, "⭕ FOV Radius", 0, 500, getSavedInt("AIM::SIZE", 0), "", "", new SeekBar.OnSeekBarChangeListener() {
+        AddSeekbar(3, "FOV Radius", 0, 500, getSavedInt("AIM::SIZE", 0), "", "", new SeekBar.OnSeekBarChangeListener() {
                 @Override
                 public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
                     UpdateConfiguration("AIM::SIZE", progress);
@@ -441,8 +745,8 @@ public class Floating extends Service {
                 }
             });
 
-        AddText(2, "⚡ Trigger Mode :", 12, Typeface.BOLD, "#FF9A9AA5");
-        AddRadioButton(2, new String[]{"None", "Shooting", "Scoping"}, getSavedInt("AIM::TRIGGER", 0), new RadioGroup.OnCheckedChangeListener() {
+        AddText(3, "Trigger Mode :", 12, Typeface.BOLD, "#FF9A9AA5");
+        AddRadioButton(3, new String[]{"None", "Shooting", "Scoping"}, getSavedInt("AIM::TRIGGER", 0), new RadioGroup.OnCheckedChangeListener() {
                 @Override
                 public void onCheckedChanged(RadioGroup group, int checkedId) {
                     UpdateConfiguration("AIM::TRIGGER", checkedId);
@@ -450,8 +754,8 @@ public class Floating extends Service {
             });
 
         // ----- Page 2: Settings -----
-        AddHeader(3, "⚙️ MENU SETTINGS");
-        AddSeekbar(3, "🎨 Menu Opacity", 30, 100, getSavedInt("menu_opacity", 100), "", "%", new SeekBar.OnSeekBarChangeListener() {
+        AddHeader(3, "MENU SETTINGS");
+        AddSeekbar(5, "Menu Opacity", 30, 100, getSavedInt("menu_opacity", 100), "", "%", new SeekBar.OnSeekBarChangeListener() {
                 @Override
                 public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
                     mainLayout.setAlpha((float) progress / 100.f);
@@ -467,7 +771,7 @@ public class Floating extends Service {
                 }
             });
 
-        AddSeekbar(3, "📐 Icon Size", 50, 200, getSavedInt("icon_size", 100), "", "%", new SeekBar.OnSeekBarChangeListener() {
+        AddSeekbar(5, "Icon Size", 50, 200, getSavedInt("icon_size", 100), "", "%", new SeekBar.OnSeekBarChangeListener() {
                 @Override
                 public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
                     ViewGroup.LayoutParams iconParams = iconImg.getLayoutParams();
@@ -488,7 +792,7 @@ public class Floating extends Service {
                 }
             });
 
-        AddSeekbar(3, "🎨 Icon Opacity", 20, 100, getSavedInt("icon_opacity", 100), "", "%", new SeekBar.OnSeekBarChangeListener() {
+        AddSeekbar(5, "Icon Opacity", 20, 100, getSavedInt("icon_opacity", 100), "", "%", new SeekBar.OnSeekBarChangeListener() {
                 @Override
                 public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
                     iconLayout.setAlpha((float) progress / 100.f);
@@ -507,7 +811,7 @@ public class Floating extends Service {
             });
 
         // ----- Config manager -----
-        AddText(3, "Config Manager :", 12, Typeface.BOLD, "#FF9A9AA5");
+        AddText(5, "Config Manager :", 12, Typeface.BOLD, "#FF9A9AA5");
 
         LinearLayout cfgRow = new LinearLayout(this);
         cfgRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -553,57 +857,11 @@ public class Floating extends Service {
                 }
             });
         cfgRow.addView(resetBtn);
-        pageLayouts[3].addView(cfgRow);
+        pageLayouts[5].addView(cfgRow);
 
-        // ----- Accent color (theme) -----
-        AddText(3, "Accent Color :", 12, Typeface.BOLD, "#FF9A9AA5");
-        final String[] accentNames = new String[]{"YELLOW", "GOLD", "CYAN", "ROSE"};
-        final String[] accentHexes = new String[]{"#FFFFC800", "#FFFFD24A", "#FF4ADEDE", "#FFFF5C7A"};
-        final Button accentBtn = MakeButton(null, "#FFF2F2F5", "#FF262A34", 10.f);
-        accentBtn.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        final Runnable renderAccent = new Runnable() {
-                @Override
-                public void run() {
-                    String cur;
-                    try {
-                        cur = configPrefs.getString("accent_hex", accentHexes[0]);
-                    } catch (Exception ex) {
-                        cur = accentHexes[0];
-                    }
-                    int idx = 0;
-                    for (int i = 0; i < accentHexes.length; i++) {
-                        if (accentHexes[i].equalsIgnoreCase(cur)) idx = i;
-                    }
-                    accentBtn.setText("ACCENT: " + accentNames[idx] + "  (tap to change)");
-                }
-            };
-        renderAccent.run();
-        accentBtn.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    String cur;
-                    try {
-                        cur = configPrefs.getString("accent_hex", accentHexes[0]);
-                    } catch (Exception ex) {
-                        cur = accentHexes[0];
-                    }
-                    int idx = 0;
-                    for (int i = 0; i < accentHexes.length; i++) {
-                        if (accentHexes[i].equalsIgnoreCase(cur)) idx = i;
-                    }
-                    int next = (idx + 1) % accentHexes.length;
-                    SharedPreferences.Editor ae = configPrefs.edit();
-                    ae.putString("accent_hex", accentHexes[next]);
-                    ae.apply();
-                    accentColor = Color.parseColor(accentHexes[next]);
-                    renderAccent.run();
-                    Toast.makeText(Floating.this, "Accent saved - full effect on next open", Toast.LENGTH_SHORT).show();
-                }
-            });
-        pageLayouts[3].addView(accentBtn);
 
         // ----- UI scaling (density multiplier, applied on next menu build) -----
-        AddSeekbar(3, "UI Scale (applies next open)", 85, 115, getSavedInt("ui_scale", 100), "", "%", new SeekBar.OnSeekBarChangeListener() {
+        AddSeekbar(5, "UI Scale (applies next open)", 85, 115, getSavedInt("ui_scale", 100), "", "%", new SeekBar.OnSeekBarChangeListener() {
                 @Override
                 public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
                     UpdateConfiguration("ui_scale", progress);
@@ -619,11 +877,52 @@ public class Floating extends Service {
             });
 
         // ----- System info -----
-        AddCenteredText(3, "SYSTEM: PMods 1.0.57 | " + screenWidth + "x" + screenHeight + " | " + screenDpi + "dpi | FPS target 60 | PING n/a (offline)", 9, Typeface.BOLD, "#FF5A5A66");
+        AddCenteredText(3, "SYSTEM: PMods 1.0.57 |" + screenWidth + "x" + screenHeight + " | " + screenDpi + "dpi | FPS target 60 | PING n/a (offline)", 9, Typeface.BOLD, "#FF5A5A66");
+
+        // Recover the menu after it was dragged off-screen: icon back to the
+        // right edge and the panel back to the middle of the display.
+        Button resetPosBtn = MakeButton("RESET MENU POSITION", "#FFF2F2F5", "#FF262A34", 10.f);
+        LinearLayout.LayoutParams posLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        posLp.topMargin = convertSizeToDp(4);
+        resetPosBtn.setLayoutParams(posLp);
+        resetPosBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    try {
+                        if (iconLayout != null && iconLayoutParams != null) {
+                            iconLayoutParams.x = Math.max(0, screenWidth - iconSize - convertSizeToDp(16));
+                            iconLayoutParams.y = Math.max(0, (screenHeight - iconSize) / 3);
+                            windowManager.updateViewLayout(iconLayout, iconLayoutParams);
+                        }
+                        if (mainLayout != null && mainLayoutParams != null) {
+                            mainLayoutParams.x = Math.max(0, (screenWidth - layoutWidth) / 2);
+                            mainLayoutParams.y = Math.max(0, (screenHeight - mainLayoutParams.height) / 2);
+                            windowManager.updateViewLayout(mainLayout, mainLayoutParams);
+                        }
+                        FitPanelHeight();
+                        Toast.makeText(Floating.this, "Menu position reset", Toast.LENGTH_SHORT).show();
+                    } catch (Exception ignored) {
+                    }
+                }
+            });
+        pageLayouts[5].addView(resetPosBtn);
+
+        // Live state of the native side: the il2cpp host it resolved the
+        // API from, whether the engine is ready and how many enemies the
+        // last frame marked.
+        statusLine = new TextView(this);
+        statusLine.setGravity(Gravity.CENTER);
+        statusLine.setTypeface(null, Typeface.BOLD);
+        statusLine.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9.f);
+        statusLine.setTextColor(Color.parseColor("#FF8A8F98"));
+        statusLine.setPadding(convertSizeToDp(10), convertSizeToDp(4), convertSizeToDp(10), convertSizeToDp(4));
+        statusLine.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        pageLayouts[5].addView(statusLine);
+        updateStatusLine();
 
         // ----- Activation (key system, tab 0) -----
         final int keyPage = 0; // Activation tab is first now
-        AddHeader(keyPage, "🔑 ACTIVATION");
+        AddHeader(keyPage, "ACTIVATION");
         AddCenteredText(keyPage, "Enter the 16-char key to unlock ESP & AIM", 10, Typeface.BOLD, "#FF9A9AA5");
 
         final TextView keyStatus = new TextView(this);
@@ -648,7 +947,7 @@ public class Floating extends Service {
         GradientDrawable inputBg = new GradientDrawable();
         inputBg.setColor(Color.parseColor("#FF101014"));
         inputBg.setCornerRadius(convertSizeToDp(8));
-        inputBg.setStroke(Math.max(1, convertSizeToDp(1)), Color.parseColor("#55FFC800"));
+        inputBg.setStroke(Math.max(1, convertSizeToDp(1)), (accentColor & 0x00FFFFFF) | 0x55000000);
         keyInput.setBackground(inputBg);
         pageLayouts[keyPage].addView(keyInput);
 
@@ -677,7 +976,7 @@ public class Floating extends Service {
                 }
             });
 
-        Button activateBtn = MakeButton("ACTIVATE / LOGIN", "#FF1A1D24", "#FFFFC800", 11.f);
+        Button activateBtn = MakeButton("ACTIVATE / LOGIN", "#FF1A1D24", String.format(java.util.Locale.US, "#%08X", accentColor), 11.f);
         LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         btnLp.leftMargin = convertSizeToDp(5);
         activateBtn.setLayoutParams(btnLp);
@@ -773,6 +1072,9 @@ public class Floating extends Service {
     // widget listeners only fire on user interaction (initial states are set
     // before listeners attach).
     private void PushSavedConfig() {
+        UpdateConfiguration("ESP::ENABLE", getSavedBool("ESP::ENABLE", true) ? 1 : 0);
+        UpdateConfiguration("ESP::ALERT", getSavedBool("ESP::ALERT", false) ? 1 : 0);
+        UpdateConfiguration("ESP::TEAMID", getSavedBool("ESP::TEAMID", false) ? 1 : 0);
         UpdateConfiguration("ESP::LINE", getSavedBool("ESP::LINE", false) ? 1 : 0);
         UpdateConfiguration("ESP::BOX", getSavedBool("ESP::BOX", false) ? 1 : 0);
         UpdateConfiguration("ESP::HEALTH", getSavedBool("ESP::HEALTH", false) ? 1 : 0);
@@ -786,10 +1088,19 @@ public class Floating extends Service {
         UpdateConfiguration("ESP::SKEL", getSavedBool("ESP::SKEL", false) ? 1 : 0);
         UpdateConfiguration("ESP::PROX", getSavedBool("ESP::PROX", false) ? 1 : 0);
         UpdateConfiguration("ESP::PROXRAD", getSavedInt("ESP::PROXRAD", 50));
+        UpdateConfiguration("ESP::MAXDIST", getSavedInt("ESP::MAXDIST", 250));
+        UpdateConfiguration("ESP::LINESTART", getSavedInt("ESP::LINESTART", 0));
+        UpdateConfiguration("ESP::CORNERS", getSavedBool("ESP::CORNERS", false) ? 1 : 0);
+        UpdateConfiguration("ESP::THICK", getSavedInt("ESP::THICK", 2));
+        UpdateConfiguration("ESP::TEXTSIZE", getSavedInt("ESP::TEXTSIZE", 8));
+        try {
+            UpdateConfiguration("ESP::COLOR", Color.parseColor(configPrefs.getString("esp_color_hex", "#FFFF3C3C")));
+        } catch (Exception ex) {
+            UpdateConfiguration("ESP::COLOR", Color.parseColor("#FFFF3C3C"));
+        }
         UpdateConfiguration("AIM::FOVRING", getSavedBool("AIM::FOVRING", true) ? 1 : 0);
         UpdateConfiguration("AIM::SMOOTH", getSavedInt("AIM::SMOOTH", 20));
         UpdateConfiguration("AIM::VISCHECK", getSavedBool("AIM::VISCHECK", false) ? 1 : 0);
-        UpdateConfiguration("AIM::KEYBIND", getSavedInt("AIM::KEYBIND", 0));
     }
 
     // ---------- Offline activation key system ----------
@@ -1020,6 +1331,8 @@ public class Floating extends Service {
 
     // Hide the panel and show the floating icon (title tap or the ▾ button).
     void minimizeMenu() {
+        menuVisible = false;
+        refreshOverlayVisibility();
         setMenuFocusable(false);
         if (mainLayout != null) mainLayout.setVisibility(View.GONE);
         if (iconLayout != null) iconLayout.setVisibility(View.VISIBLE);
@@ -1036,21 +1349,52 @@ public class Floating extends Service {
             setMenuFocusable(curTab == 0 && !isActivated());
             return;
         }
-        tabButtons[curTab].setBackgroundColor(accentColor);
-        ((TextView) tabButtons[curTab].getChildAt(0)).setTextColor(Color.parseColor("#FF1A1D24"));
+        tabButtons[curTab].setBackgroundColor(Color.parseColor("#FF2E3F9E"));
+        ((TextView) tabButtons[curTab].getChildAt(0)).setTextColor(Color.WHITE);
         pageLayouts[curTab].setVisibility(View.VISIBLE);
 
         pageLayouts[lastSelectedPage].setVisibility(View.GONE);
         lastSelectedPage = curTab;
+        // Each tab page shares one ScrollView now - start at its top.
+        if (pageScroll != null) pageScroll.scrollTo(0, 0);
 
         for (int j = 0; j < tabButtons.length; j++) {
             if (j != curTab) {
-                tabButtons[j].setBackgroundColor(tabIdleColor);
+                tabButtons[j].setBackgroundColor(Color.parseColor("#FF131A45"));
                 ((TextView) tabButtons[j].getChildAt(0)).setTextColor(tabIdleText);
             }
         }
         // Only the activation page (while locked) needs keyboard focus.
         setMenuFocusable(curTab == 0 && !isActivated());
+        FitPanelHeight();
+    }
+
+    /**
+     * Sizes the panel to the content of the selected tab. Short pages (Colors,
+     * Memory, Settings) end right after their last row instead of leaving a
+     * clipped row at the border; long pages stop at the cap and scroll.
+     */
+    void FitPanelHeight() {
+        if (mainLayoutParams == null || pageLayouts == null || mainLayout == null) return;
+        if (lastSelectedPage < 0 || lastSelectedPage >= pageLayouts.length) return;
+        if (pageLayouts[lastSelectedPage].getVisibility() != View.VISIBLE) return;
+        try {
+            int widthSpec = View.MeasureSpec.makeMeasureSpec(Math.max(1, layoutWidth), View.MeasureSpec.EXACTLY);
+            pageLayouts[lastSelectedPage].measure(widthSpec, View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+            int content = pageLayouts[lastSelectedPage].getMeasuredHeight();
+            if (content <= 0) return;
+            // Keep the title bar where the user put it: the panel grows downwards
+            // and stops at the screen edge.
+            int maxH = Math.min(convertSizeToDp(480),
+                    screenHeight - mainLayoutParams.y - convertSizeToDp(16));
+            int wanted = chromeHeight + content;
+            wanted = Math.max(wanted, convertSizeToDp(150));
+            wanted = Math.min(wanted, maxH);
+            if (wanted == mainLayoutParams.height) return;
+            mainLayoutParams.height = wanted;
+            windowManager.updateViewLayout(mainLayout, mainLayoutParams);
+        } catch (Throwable ignored) {
+        }
     }
 	
     @SuppressLint("ClickableViewAccessibility")
@@ -1073,7 +1417,7 @@ public class Floating extends Service {
         GradientDrawable mainLayoutBg = new GradientDrawable();
         mainLayoutBg.setColor(Color.parseColor("#F21A1D24"));
         mainLayoutBg.setCornerRadius(convertSizeToDp(14));
-        mainLayoutBg.setStroke(Math.max(1, convertSizeToDp(1)), Color.parseColor("#33FFC800"));
+        mainLayoutBg.setStroke(Math.max(1, convertSizeToDp(1)), (accentColor & 0x00FFFFFF) | 0x33000000);
         mainLayout.setBackground(mainLayoutBg);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             // Clip header/tabs/pages to the rounded corners and add a soft shadow.
@@ -1086,11 +1430,7 @@ public class Floating extends Service {
         headerLayout.setClickable(true);
         GradientDrawable headerBg = new GradientDrawable();
         headerBg.setOrientation(GradientDrawable.Orientation.LEFT_RIGHT);
-        if (Build.VERSION.SDK_INT >= 24) {
-            headerBg.setColors(new int[]{Color.parseColor("#FF26262E"), Color.parseColor("#FF1A1A20")});
-        } else {
-            headerBg.setColor(Color.parseColor("#FF202027"));
-        }
+        headerBg.setColors(new int[]{Color.parseColor("#FF2E3F9E"), Color.parseColor("#FF1B2569")});
         headerBg.setCornerRadius(0);
         headerLayout.setBackground(headerBg);
         headerLayout.setPadding(convertSizeToDp(10), convertSizeToDp(4), convertSizeToDp(10), convertSizeToDp(4));
@@ -1099,20 +1439,26 @@ public class Floating extends Service {
 		
 		textTitle = new TextView(this);
         RelativeLayout.LayoutParams titleParams = new RelativeLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT);
-        titleParams.addRule(RelativeLayout.CENTER_IN_PARENT);
+        titleParams.addRule(RelativeLayout.ALIGN_PARENT_START);
         textTitle.setLayoutParams(titleParams);
         textTitle.setSingleLine(true);
-        textTitle.setMaxWidth(convertSizeToDp(240));
-        textTitle.setGravity(Gravity.CENTER);
-        textTitle.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
-        textTitle.setLetterSpacing(0.08f);
+        textTitle.setMaxWidth(convertSizeToDp(320));
+        textTitle.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
+        textTitle.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13);
+        textTitle.setLetterSpacing(0.04f);
 		textTitle.setText(Title());
 		//textTitle.setTypeface(Typeface.DEFAULT_BOLD);
-        textTitle.setTypeface(Typeface.createFromAsset(getAssets(), "fonts/fox.ttf"));
+        textTitle.setTypeface(Typeface.DEFAULT_BOLD);
         textTitle.setTextColor(Color.WHITE);
         headerLayout.addView(textTitle);
         // Visible minimize affordance; the title tap does the same thing.
-        Button minimizeBtn = MakeButton("▾", String.format(java.util.Locale.US, "#%08X", accentColor), "#3326262E", 16.f);
+        // U+25BE renders as a flat bar in the system font, so the triangle is
+        // drawn explicitly instead of relying on a glyph.
+        Button minimizeBtn = new Button(this);
+        GradientDrawable minTile = new GradientDrawable();
+        minTile.setColor(Color.parseColor("#3326262E"));
+        minTile.setCornerRadius(convertSizeToDp(8));
+        minimizeBtn.setBackground(new LayerDrawable(new Drawable[]{minTile, makeTriDrawable(accentColor)}));
         minimizeBtn.setContentDescription("Minimize menu");
         RelativeLayout.LayoutParams minParams = new RelativeLayout.LayoutParams(convertSizeToDp(40), ViewGroup.LayoutParams.MATCH_PARENT);
         minParams.addRule(RelativeLayout.ALIGN_PARENT_END);
@@ -1187,36 +1533,57 @@ public class Floating extends Service {
         headerLayout.setOnTouchListener(onTitleListener);
         textTitle.setOnTouchListener(onTitleListener);
 
+        // Six tabs do not fit into the panel width: the row scrolls sideways
+        // instead of clipping the last tab.
+        HorizontalScrollView tabScroll = new HorizontalScrollView(this);
+        tabScroll.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, tabHeight));
+        tabScroll.setHorizontalScrollBarEnabled(false);
+        tabScroll.setBackgroundColor(Color.parseColor("#FF131A45"));
+
         LinearLayout tabLayout = new LinearLayout(this);
-        tabLayout.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, tabHeight));
+        tabLayout.setLayoutParams(new ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
         tabLayout.setOrientation(LinearLayout.HORIZONTAL);
-        tabLayout.setBackgroundColor(tabIdleColor);
-        mainLayout.addView(tabLayout);
+        tabScroll.addView(tabLayout);
+        mainLayout.addView(tabScroll);
 
         View tabDivider = new View(this);
         tabDivider.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, convertSizeToDp(1))));
-        tabDivider.setBackgroundColor(Color.parseColor("#33FFC800"));
+        tabDivider.setBackgroundColor((accentColor & 0x00FFFFFF) | 0x33000000);
         mainLayout.addView(tabDivider);
+        chromeHeight = menuButtonSize + tabHeight + Math.max(1, convertSizeToDp(1));
 
         tabButtons = new RelativeLayout[listTab.length];
+
+        // One shared ScrollView for the whole panel. Stacking one ScrollView per
+        // tab (the old addView inside this loop) split the body into four
+        // quarters and squeezed the active page into a thin strip.
+        pageScroll = new ScrollView(this);
+        pageScroll.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        pageScroll.setVerticalScrollBarEnabled(true); // scroll affordance: pages are taller than the panel
+        pageScroll.setBackgroundColor(Color.parseColor("#FF0D0D14"));
+        LinearLayout pageHost = new LinearLayout(this);
+        pageHost.setOrientation(LinearLayout.VERTICAL);
+        pageHost.setLayoutParams(new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        pageScroll.addView(pageHost);
+        mainLayout.addView(pageScroll);
+
         for (int i = 0; i < tabButtons.length; i++) {
             pageLayouts[i] = new LinearLayout(this);
             pageLayouts[i].setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             pageLayouts[i].setOrientation(LinearLayout.VERTICAL);
-            pageLayouts[i].setPadding(convertSizeToDp(8), convertSizeToDp(6), convertSizeToDp(8), convertSizeToDp(6));
-
-            ScrollView scrollView = new ScrollView(this);
-            scrollView.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-            scrollView.setVerticalScrollBarEnabled(false);
-            scrollView.addView(pageLayouts[i]);
+            // The bottom padding keeps the last row clear of the panel border when
+            // the page is scrolled to its end.
+            pageLayouts[i].setPadding(convertSizeToDp(8), convertSizeToDp(6), convertSizeToDp(8), convertSizeToDp(16));
+            pageHost.addView(pageLayouts[i]);
 
             tabButtons[i] = new RelativeLayout(this);
-            tabButtons[i].setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+            int tabWidth = Math.max(convertSizeToDp(58), layoutWidth / listTab.length);
+            tabButtons[i].setLayoutParams(new LinearLayout.LayoutParams(tabWidth, ViewGroup.LayoutParams.MATCH_PARENT));
             if (i != 0) {
-                tabButtons[i].setBackgroundColor(tabIdleColor);
+                tabButtons[i].setBackgroundColor(Color.parseColor("#FF131A45"));
                 pageLayouts[i].setVisibility(View.GONE);
             } else {
-                tabButtons[i].setBackgroundColor(accentColor);
+                tabButtons[i].setBackgroundColor(Color.parseColor("#FF2E3F9E"));
                 pageLayouts[i].setVisibility(View.VISIBLE);
             }
 
@@ -1224,9 +1591,10 @@ public class Floating extends Service {
             tabText.setLayoutParams(new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
             tabText.setGravity(Gravity.CENTER);
             tabText.setText(listTab[i]);
-            tabText.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.f);
+            tabText.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9.f);
+            tabText.setSingleLine(true);
             tabText.setTypeface(null, Typeface.BOLD);
-            tabText.setTextColor(i == 0 ? Color.parseColor("#FF1A1D24") : tabIdleText);
+            tabText.setTextColor(i == 0 ? Color.WHITE : Color.parseColor("#FFB9C2EE"));
             tabButtons[i].addView(tabText);
 
             final int curTab = i;
@@ -1238,10 +1606,18 @@ public class Floating extends Service {
 				});
 
             tabLayout.addView(tabButtons[i]);
-            mainLayout.addView(scrollView);
         }
 
+        Log.i("PMods", "addView menu begin");
         windowManager.addView(mainLayout, mainLayoutParams);
+        Log.i("PMods", "addView menu done");
+        // First layout pass has a measured page now: fit the panel to it.
+        mainLayout.post(new Runnable() {
+            @Override
+            public void run() {
+                FitPanelHeight();
+            }
+        });
 
         AddFeatures();
 
@@ -1273,7 +1649,7 @@ public class Floating extends Service {
         GradientDrawable iconBg = new GradientDrawable();
         iconBg.setColor(Color.parseColor("#E61A1D24"));
         iconBg.setCornerRadius(convertSizeToDp(12));
-        iconBg.setStroke(Math.max(1, convertSizeToDp(1)), Color.parseColor("#66FFC800"));
+        iconBg.setStroke(Math.max(1, convertSizeToDp(1)), (accentColor & 0x00FFFFFF) | 0x66000000);
         iconLayout.setBackground(iconBg);
         iconLayout.setPadding(convertSizeToDp(4), convertSizeToDp(4), convertSizeToDp(4), convertSizeToDp(4));
 
@@ -1331,6 +1707,8 @@ public class Floating extends Service {
 							if (Math.abs(Xdiff) <= tapSlop && Math.abs(Ydiff) <= tapSlop) {
 								mainLayout.setVisibility(View.VISIBLE);
 								iconLayout.setVisibility(View.GONE);
+								menuVisible = true;
+								refreshOverlayVisibility();
 								// Restore keyboard access if we were minimized on the key page.
 								setMenuFocusable(lastSelectedPage == 0 && !isActivated());
 							}
@@ -1365,7 +1743,9 @@ public class Floating extends Service {
 				}
 			});
 
+        Log.i("PMods", "addView icon begin");
         windowManager.addView(iconLayout, iconLayoutParams);
+        Log.i("PMods", "addView icon done");
     }
 
     LinearLayout CreateHolder(Object data) {
@@ -1413,6 +1793,149 @@ public class Floating extends Service {
             ((ViewGroup) data).addView(textView);
     }
 
+    // The overlay only needs the full frame rate while something is drawn.
+    // Shows or hides the drawing layer depending on what has to be visible.
+    void refreshOverlayVisibility() {
+        try {
+            if (canvasLayout == null) return;
+            // The panel is its own window: the canvas only has to be visible
+            // when the ESP or the ring actually draws something.
+            boolean show = espActive || ringActive;
+            int want = show ? View.VISIBLE : View.INVISIBLE;
+            if (canvasLayout.getVisibility() != want)
+                canvasLayout.setVisibility(want);
+        } catch (Exception ex) {
+            ex.printStackTrace();
+        }
+    }
+
+    void refreshEspActive() {
+        boolean active = false;
+        try {
+            // The master switch alone draws nothing: the overlay is only needed
+            // when the master is on AND at least one ESP feature is enabled.
+            boolean master = !"0".equals(configPrefs.getString("ESP::ENABLE", "1"));
+            String[] espKeys = {"ESP::LINE", "ESP::BOX", "ESP::HEALTH", "ESP::NAME",
+                    "ESP::DISTANCE", "ESP::TEAMID", "ESP::SKEL", "ESP::ALERT", "ESP::PROX"};
+            boolean feature = false;
+            for (String k : espKeys) {
+                if (!"0".equals(configPrefs.getString(k, "0"))) {
+                    feature = true;
+                    break;
+                }
+            }
+            // The FOV ring is aim related, so it keeps the canvas alive even
+            // when the ESP master switch is off. A radius of 0 draws nothing.
+            int fovSize = 0;
+            try {
+                fovSize = Integer.parseInt(configPrefs.getString("AIM::SIZE", "0").trim());
+            } catch (Exception ignored) {
+            }
+            boolean ring = !"0".equals(configPrefs.getString("AIM::FOVRING", "1")) && fovSize > 0;
+            active = master && feature;
+            ringActive = ring;
+        } catch (Exception ex) {
+            active = true;
+            ringActive = true;
+        }
+        espActive = active;
+        refreshOverlayVisibility();
+        // A toggle or slider can change what is drawn without waiting for the
+        // next tick of the ring timer.
+        try {
+            if ((espActive || ringActive) && canvasLayout != null)
+                canvasLayout.postInvalidate();
+        } catch (Exception ignored) {
+        }
+    }
+
+    // The diagnostics page mirrors the native state and the heap usage.
+    void updateMemoryLine() {
+        if (memoryLine == null) return;
+        String st;
+        try {
+            st = MemoryStatus();
+        } catch (Throwable t) {
+            st = "state unavailable";
+        }
+        if (st == null) st = "";
+        Runtime rt = Runtime.getRuntime();
+        long usedMb = (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024);
+        long maxMb = rt.maxMemory() / (1024 * 1024);
+        st = st + "\nHEAP " + usedMb + " / " + maxMb + " MB";
+        String current = memoryLine.getText().toString();
+        if (st.equals(current)) return;
+        memoryLine.setText(st);
+    }
+
+    // Full report text: native side plus device and preference snapshot. Used
+    // by both COPY and DUMP so the two always agree.
+    String buildEngineReport() {
+        String nativeReport;
+        try {
+            nativeReport = Report();
+        } catch (Throwable t) {
+            nativeReport = "native report unavailable: " + t;
+        }
+        if (nativeReport == null) nativeReport = "native report empty";
+        StringBuilder sb = new StringBuilder(4096);
+        sb.append("PMods 1.0.57 engine report\n");
+        sb.append("generated: ").append(new Date().toString()).append('\n');
+        sb.append("device: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
+                .append(" / Android ").append(Build.VERSION.RELEASE).append('\n');
+        Runtime rt = Runtime.getRuntime();
+        sb.append("heap: ").append((rt.totalMemory() - rt.freeMemory()) / (1024 * 1024))
+                .append('/').append(rt.maxMemory() / (1024 * 1024)).append(" MB\n\n");
+        sb.append(nativeReport).append('\n');
+        sb.append("PREFS\n");
+        for (Map.Entry<String, ?> en : configPrefs.getAll().entrySet()) {
+            String k = en.getKey();
+            // Never export the activation key/material to a world-readable file.
+            if (k != null && k.toLowerCase(java.util.Locale.US).contains("activation")) continue;
+            sb.append("  ").append(k).append('=').append(String.valueOf(en.getValue())).append('\n');
+        }
+        return sb.toString();
+    }
+
+    // Writes the report next to the crash log. The game's external files dir
+    // is readable through adb without root, unlike /data/data.
+    String dumpEngineReport() {
+        String path = null;
+        FileOutputStream out = null;
+        try {
+            File dir = getExternalFilesDir(null);
+            if (dir == null) dir = getFilesDir();
+            File f = new File(dir, "chitoge_report.txt");
+            out = new FileOutputStream(f, false);
+            out.write(buildEngineReport().getBytes("UTF-8"));
+            out.flush();
+            path = f.getAbsolutePath();
+        } catch (Exception ex) {
+            Log.e("PMods", "report write failed", ex);
+        } finally {
+            if (out != null) try {
+                out.close();
+            } catch (Exception ignored) {
+            }
+        }
+        return path;
+    }
+
+    void updateStatusLine() {
+        if (statusLine == null) return;
+        String st;
+        try {
+            st = Status();
+        } catch (Throwable t) {
+            st = "status unavailable";
+        }
+        if (st == null) st = "";
+        // Writing the same text again would trigger a layout pass for nothing.
+        String current = statusLine.getText().toString();
+        if (st.equals(current)) return;
+        statusLine.setText(st);
+    }
+
     void AddHeader(Object data, String text) {
         LinearLayout headerLayout = new LinearLayout(this);
         headerLayout.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -1421,7 +1944,7 @@ public class Floating extends Service {
 
         TextView textView = new TextView(this);
         textView.setText(text);
-        textView.setTextColor(Color.parseColor("#FFFFC800"));
+        textView.setTextColor(accentColor);
         textView.setTypeface(Typeface.DEFAULT_BOLD);
         textView.setPadding(convertSizeToDp(12), convertSizeToDp(7), convertSizeToDp(12), convertSizeToDp(7));
         textView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.f);
@@ -1438,14 +1961,55 @@ public class Floating extends Service {
     }
 
     void AddSwitch(Object data, String text, boolean checked, CompoundButton.OnCheckedChangeListener listener) {
-        Switch toggle = new Switch(this);
-        toggle.setText(text);
+        // The reference layout: [check box] [label] ................ [switch]
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setBackgroundColor(Color.parseColor("#FF0D0D14"));
+        row.setPadding(convertSizeToDp(8), convertSizeToDp(4), convertSizeToDp(8), convertSizeToDp(4));
+        row.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        final CheckBox box = new CheckBox(this);
+        box.setChecked(checked);
+        box.setButtonTintList(ColorStateList.valueOf(accentColor));
+        box.setPadding(0, 0, 0, 0);
+        row.addView(box, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView label = new TextView(this);
+        label.setText(text);
+        label.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.f);
+        label.setTextColor(Color.parseColor("#FFF2F2F5"));
+        label.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
+        label.setSingleLine(true);
+        LinearLayout.LayoutParams labelParams = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        labelParams.leftMargin = convertSizeToDp(4);
+        row.addView(label, labelParams);
+
+        final Switch toggle = new Switch(this);
+        toggle.setText("");
         toggle.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.f);
         toggle.setTextColor(Color.parseColor("#FFF2F2F5"));
         toggle.setChecked(checked);
-        toggle.setPadding(convertSizeToDp(12), convertSizeToDp(4), convertSizeToDp(12), convertSizeToDp(4));
-        toggle.setOnCheckedChangeListener(listener);
-        toggle.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        toggle.setPadding(0, 0, 0, 0);
+        row.addView(toggle, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // The check box mirrors the switch and drives it.
+        box.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                if (toggle.isChecked() != isChecked)
+                    toggle.setChecked(isChecked);
+            }
+        });
+        toggle.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                if (box.isChecked() != isChecked)
+                    box.setChecked(isChecked);
+                if (listener != null)
+                    listener.onCheckedChanged(buttonView, isChecked);
+            }
+        });
 
         if (Build.VERSION.SDK_INT >= 23) {
             ColorStateList thumbColors = new ColorStateList(
@@ -1455,7 +2019,7 @@ public class Floating extends Service {
                     },
                     new int[]{
                             Color.parseColor("#FFB0B0BA"),
-                            Color.parseColor("#FFFFC800")
+                            accentColor
                     }
             );
             toggle.setThumbTintList(thumbColors);
@@ -1466,16 +2030,16 @@ public class Floating extends Service {
                     },
                     new int[]{
                             Color.parseColor("#FF3A3A44"),
-                            Color.parseColor("#80FFC800")
+                            (accentColor & 0x00FFFFFF) | 0x80000000
                     }
             );
             toggle.setTrackTintList(trackColors);
         }
 
         if (data instanceof Integer)
-            pageLayouts[(Integer) data].addView(toggle);
+            pageLayouts[(Integer) data].addView(row);
         else if (data instanceof ViewGroup)
-            ((ViewGroup) data).addView(toggle);
+            ((ViewGroup) data).addView(row);
     }
     void AddSeekbar(Object data, String text, int min, int max, int value, final String prefix, final String suffix, final SeekBar.OnSeekBarChangeListener listener) {
         LinearLayout linearLayout = new LinearLayout(this);
@@ -1497,8 +2061,8 @@ public class Floating extends Service {
             seekBar.setProgress(min);
         }
         if (Build.VERSION.SDK_INT >= 21) {
-            seekBar.setThumbTintList(ColorStateList.valueOf(Color.parseColor("#FFFFC800")));
-            seekBar.setProgressTintList(ColorStateList.valueOf(Color.parseColor("#FFFFC800")));
+            seekBar.setThumbTintList(ColorStateList.valueOf(accentColor));
+            seekBar.setProgressTintList(ColorStateList.valueOf(accentColor));
         }
         seekBar.setPadding(convertSizeToDp(15), convertSizeToDp(8), convertSizeToDp(15), convertSizeToDp(8));
 
@@ -1508,7 +2072,7 @@ public class Floating extends Service {
         textValue.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.f);
         textValue.setLayoutParams(new RelativeLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         textValue.setPadding(convertSizeToDp(15), convertSizeToDp(4), convertSizeToDp(15), convertSizeToDp(4));
-        textValue.setTextColor(Color.parseColor("#FFFFC800"));
+        textValue.setTextColor(accentColor);
 
         final int minimValue = min;
         seekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
@@ -1560,13 +2124,13 @@ public class Floating extends Service {
         for (int i = 0; i < list.length; i++) {
             rb[i] = new RadioButton(this);
             if (i == defaultCheckedId) rb[i].setChecked(true);
-            rb[i].setPadding(convertSizeToDp(10), convertSizeToDp(3), convertSizeToDp(10), convertSizeToDp(3));
+            rb[i].setPadding(convertSizeToDp(10), convertSizeToDp(6), convertSizeToDp(10), convertSizeToDp(6));
             rb[i].setText(list[i]);
             rb[i].setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.f);
             rb[i].setId(View.generateViewId());
             rb[i].setGravity(Gravity.LEFT);
             rb[i].setTextColor(Color.parseColor("#FFF2F2F5"));
-            rb[i].setButtonTintList(ColorStateList.valueOf(Color.parseColor("#FFFFC800")));
+            rb[i].setButtonTintList(ColorStateList.valueOf(accentColor));
 
             rg.addView(rb[i]);
         }
@@ -1592,8 +2156,40 @@ public class Floating extends Service {
     // Shared pill-button builder (SAVE / LOAD / RESET / accent / PASTE / ACTIVATE /
     // COPY HWID): text, foreground hex, background hex, text size in dp.
     // LayoutParams and click listeners stay with the caller - they differ per row.
-    Button MakeButton(String text, String fgHex, String bgHex, float sizeDip) {
-        Button b = new Button(this);
+    // Down-pointing triangle for the minimize button: drawn as a Path because
+    // the U+25BE glyph renders as a flat bar in the system font here.
+    Drawable makeTriDrawable(final int color) {
+        return new Drawable() {
+            private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+            @Override
+            public void draw(Canvas canvas) {
+                p.setColor(color);
+                float w = getBounds().width();
+                float h = getBounds().height();
+                float cx = w / 2f;
+                float cy = h / 2f;
+                float half = Math.min(w, h) * 0.30f;
+                Path path = new Path();
+                path.moveTo(cx - half, cy - half * 0.7f);
+                path.lineTo(cx + half, cy - half * 0.7f);
+                path.lineTo(cx, cy + half);
+                path.close();
+                canvas.drawPath(path, p);
+            }
+
+            @Override
+            public void setAlpha(int alpha) { p.setAlpha(alpha); }
+
+            @Override
+            public void setColorFilter(ColorFilter cf) { p.setColorFilter(cf); }
+
+            @Override
+            public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+        };
+    }
+
+    Button MakeButton(String text, String fgHex, String bgHex, float sizeDip) {        Button b = new Button(this);
         if (text != null) {
             b.setText(text);
         }
@@ -1637,6 +2233,11 @@ public class Floating extends Service {
                     screenWidth = screenSize.x;
                     screenHeight = screenSize.y;
 
+                    try {
+                        setScreenSize(screenWidth, screenHeight);
+                    } catch (Throwable ignored) {
+                    }
+
                     if (canvasLayout != null && canvasLayoutParams != null) {
                         windowManager.updateViewLayout(canvasLayout, canvasLayoutParams);
                     }
@@ -1648,15 +2249,11 @@ public class Floating extends Service {
             if (msg.what == 1) {
                 try {
                     String base = Title();
-                    if (base == null || base.length() < 2 || M_RAND_TITLE == null || M_RAND_TITLE.length() == 0 || textTitle == null) {
+                    if (base == null || base.length() < 2 || textTitle == null) {
                         return;
                     }
-                    java.util.concurrent.ThreadLocalRandom random = java.util.concurrent.ThreadLocalRandom.current();
-                    int randIdx = random.nextInt(base.length());
-                    int randChoose = random.nextInt(M_RAND_TITLE.length());
-                    char[] newTitle = base.toCharArray();
-                    newTitle[randIdx] = M_RAND_TITLE.charAt(randChoose);
-                    textTitle.setText(String.valueOf(newTitle));
+                    // The reference title bar is static: no character scrambling.
+                    textTitle.setText(base);
                 } catch (Exception ex) {
                     ex.printStackTrace();
                 }
@@ -1675,10 +2272,30 @@ public class Floating extends Service {
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY);
             while (isAlive() && !isInterrupted()) {
                 try {
+                    // Nothing to redraw at the ESP rate: a full screen layer
+                    // that keeps requesting frames starves the game and shows
+                    // up as a freeze.
+                    if (!espActive) {
+                        if (ringActive) {
+                            // The ring is static geometry: one refresh per
+                            // second keeps it visible without 30 full-screen
+                            // redraws per second.
+                            if (canvasLayout != null)
+                                canvasLayout.postInvalidate();
+                            Thread.sleep(1000L);
+                        } else {
+                            Thread.sleep(250L);
+                        }
+                        continue;
+                    }
                     long t1 = System.currentTimeMillis();
-                    canvasLayout.postInvalidate();
+                    if (canvasLayout != null)   // torn down while the loop runs
+                        canvasLayout.postInvalidate();
                     long td = System.currentTimeMillis() - t1;
-                    Thread.sleep(Math.max(0, sleepTime - td));
+                    // 30 FPS while the ESP draws. Every frame walks the enemy
+                    // list and calls into the game, so the extra frames cost
+                    // more than they show.
+                    Thread.sleep(Math.max(0, 33L - td));
                 } catch (Exception ex) {
                     ex.printStackTrace();
                 }
@@ -1705,6 +2322,18 @@ public class Floating extends Service {
                     if (now - lastTitleShuffle > 3000) {
                         lastTitleShuffle = now;
                         handler.sendEmptyMessage(1);
+                    }
+
+                    // Refresh the native state line once per second.
+                    if (now - lastStatusUpdate > 2000) {
+                        lastStatusUpdate = now;
+                        handler.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                updateStatusLine();
+                                updateMemoryLine();
+                            }
+                        });
                     }
 
                     long td = System.currentTimeMillis() - t1;

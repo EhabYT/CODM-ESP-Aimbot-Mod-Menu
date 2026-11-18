@@ -9,6 +9,7 @@
 #include <dlfcn.h>
 #include <sys/system_properties.h>
 #include <android/log.h>
+#include <inttypes.h>
 
 #define TAG_NAME    "dlfcn_ex"
 #define LOG_DBG
@@ -220,6 +221,23 @@ static void *fake_dlopen(const char *filename, int flags) {
     }
 }
 
+/* True when the address is inside an executable mapping of this process. */
+static int is_executable_address(uintptr_t addr) {
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (!f) return 0;
+    char line[512];
+    int found = 0;
+    while (fgets(line, sizeof line, f)) {
+        uintptr_t start = 0, end = 0;
+        char perms[8] = {0};
+        if (sscanf(line, "%" SCNxPTR "-%" SCNxPTR " %7s", &start, &end, perms) < 3) continue;
+        if (perms[2] != 'x') continue;
+        if (addr >= start && addr < end) { found = 1; break; }
+    }
+    fclose(f);
+    return found;
+}
+
 static void *fake_dlsym(void *handle, const char *name) {
     int k;
     struct ctx *ctx = (struct ctx *) handle;
@@ -231,6 +249,16 @@ static void *fake_dlsym(void *handle, const char *name) {
             /*  NB: sym->st_value is an offset into the section for relocatables,
             but a VMA for shared libs or exe files, so we have to subtract the bias */
             void *ret = (char *) ctx->load_addr + sym->st_value - ctx->bias;
+            /* The bias is a heuristic taken from the first PROGBITS section.
+             * For a shared library the symbol value is already a VMA, so the
+             * unbiased address is the correct one. The candidate that lands
+             * in an executable mapping wins - a shifted address faults on the
+             * first call into the resolved function. */
+            void *plain = (char *) ctx->load_addr + sym->st_value;
+            if (!is_executable_address((uintptr_t) ret) && is_executable_address((uintptr_t) plain)) {
+                log_info("%s: unbiased address %p (biased would be %p)", name, plain, ret);
+                ret = plain;
+            }
             log_info("%s found at %p", name, ret);
             return ret;
         }
