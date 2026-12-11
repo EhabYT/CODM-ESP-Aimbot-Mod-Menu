@@ -55,8 +55,60 @@ namespace {
     }
 
     void diagHandler(int sig, siginfo_t *si, void *ucp) {
+        // FIRST: a fault of a thread inside a fault-guarded section (a probe
+        // into memory the runtime just unmapped, a stale game pointer in an
+        // ESP frame) is not a crash - return to that section's sigsetjmp
+        // without writing a record. This must not depend on the chain below:
+        // the chain ends at the game's crash SDK, which swallows signals and
+        // re-executes the faulting instruction forever - observed as a resolve
+        // thread stuck inside its class scan while identical fault records
+        // flooded the log. GuardScope itself no longer installs any handler
+        // (that raced with this handler and with the watchdog); recovery goes
+        // through here, which is re-claimed every few milliseconds.
+        if ((sig == SIGSEGV || sig == SIGBUS) && Il2CppDirect::GuardActive()) {
+            // ...but a guarded fault still has to leave a trace. Without one
+            // a scan that keeps faulting is invisible in the diag file (the
+            // records below are never reached, and logcat rotates away in
+            // minutes), and a guarded fault is precisely what wedges a thread
+            // under houdini - so these lines are how a regression of the
+            // page-probe protection gets spotted. Throttled: the first
+            // sixteen, then every 256th.
+            static volatile sig_atomic_t g_guardRecs = 0;
+            int gr = (int) g_guardRecs;
+            g_guardRecs = (sig_atomic_t) (gr + 1);
+            int gfd = g_diagFd;
+            if (gfd >= 0 && (gr < 16 || (gr & 255) == 0)) {
+                void *gpc = 0;
+                if (ucp) {
+#if defined(__aarch64__)
+                    gpc = (void *) ((ucontext_t *) ucp)->uc_mcontext.pc;
+#elif defined(__arm__)
+                    gpc = (void *) ((ucontext_t *) ucp)->uc_mcontext.arm_pc;
+#elif defined(__x86_64__)
+                    gpc = (void *) ((ucontext_t *) ucp)->uc_mcontext.gregs[REG_RIP];
+#endif
+                }
+                char b[192];
+                int gn = snprintf(b, sizeof b, "G sig=%d pc=%p tid=%d stage=%d sub=%d n=%d\n",
+                                  sig, gpc, (int) syscall(__NR_gettid),
+                                  g_diagStage, g_diagSub, gr);
+                if (gn > 0) diagWriteAll(gfd, b, (size_t) gn);
+            }
+            Il2CppDirect::GuardJump();
+        }
+
         int fd = g_diagFd;
         if (fd >= 0) {
+            // Cap the records: a fault that keeps re-executing (the crash SDK
+            // swallows the signal, the instruction faults again) used to write
+            // a full /proc/self/maps per record - observed 1.55 GB log with
+            // 3795 identical records. Only the first few records get the full
+            // unwind + maps, later ones are a single cheap line.
+            static volatile sig_atomic_t g_diagRecords = 0;
+            int rec = (int) g_diagRecords;
+            if (rec < 8)
+                g_diagRecords = (sig_atomic_t) (rec + 1);
+
             char name[16] = {0};
             prctl(PR_GET_NAME, name);
 
@@ -72,10 +124,18 @@ namespace {
             }
 
             char line[320];
-            int n = snprintf(line, sizeof line,
-                             "D sig=%d code=%d addr=%p pc=%p tid=%d name=%s stage=%d sub=%d\n",
-                             sig, si ? si->si_code : -1, si ? si->si_addr : (void *) 0, pc,
-                             (int) syscall(__NR_gettid), name, g_diagStage, g_diagSub);
+            int n;
+            if (rec >= 8) {
+                n = snprintf(line, sizeof line, "D sig=%d pc=%p tid=%d stage=%d (suppressed)\n",
+                             sig, pc, (int) syscall(__NR_gettid), g_diagStage);
+                if (n > 0) diagWriteAll(fd, line, (size_t) n);
+                goto chain;
+            }
+
+            n = snprintf(line, sizeof line,
+                         "D sig=%d code=%d addr=%p pc=%p tid=%d name=%s stage=%d sub=%d\n",
+                         sig, si ? si->si_code : -1, si ? si->si_addr : (void *) 0, pc,
+                         (int) syscall(__NR_gettid), name, g_diagStage, g_diagSub);
             if (n > 0) diagWriteAll(fd, line, (size_t) n);
 
             DiagUnwind u;
@@ -94,6 +154,7 @@ namespace {
 
             // Raw maps at the moment of death: every pc above and every library
             // loaded so far can be symbolized offline against these ranges.
+            {
             int mfd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
             if (mfd >= 0) {
                 diagWriteAll(fd, "M\n", 2);
@@ -104,8 +165,11 @@ namespace {
                 close(mfd);
             }
             diagWriteAll(fd, "E\n", 2);
+            }
         }
 
+    chain:
+        ;
         // Chain: the game's own crash handler (CrashSight) still gets its turn.
         if (sig > 0 && sig < 64) {
             struct sigaction &prev = g_diagPrev[sig];
@@ -267,17 +331,38 @@ namespace {
             if (displaced)
                 DiagInstall();
             if (i % 500 == 0 && g_diagFd >= 0) {
-                char b[48];
-                int n = snprintf(b, sizeof b, "W i=%d stage=%d\n", (int) i, g_diagStage);
+                char b[64];
+                int n = snprintf(b, sizeof b, "W i=%d stage=%d sub=%d\n",
+                                 (int) i, g_diagStage, g_diagSub);
                 if (n > 0) diagWriteAll(g_diagFd, b, (size_t) n);
             }
-            // The crash SDK only fights for the handler while the game boots.
-            // Re-claiming it every 10 ms for the whole session burned CPU for
-            // nothing, so the cadence drops once the start-up window is over.
-            if (i < 12000)
-                usleep(10000);   // 10 ms during the first two minutes
-            else
-                usleep(250000);  // 250 ms afterwards
+            // A resolve thread wedged mid-attempt stops advancing stage and
+            // sub while this loop keeps running - the signature of the
+            // houdini fault storm (observed: the scan thread spun forever on
+            // one instruction and stage never left 8 for the whole session).
+            // Say it once a minute instead of leaving a silent stage-8.
+            {
+                static int s_lastStage = -1, s_lastSub = -1;
+                static long s_stallAt = 0;
+                if (g_diagStage != s_lastStage || g_diagSub != s_lastSub) {
+                    s_lastStage = g_diagStage;
+                    s_lastSub = g_diagSub;
+                    s_stallAt = i;
+                } else if (g_diagFd >= 0 && i - s_stallAt >= 6000) {
+                    char b[80];
+                    int n = snprintf(b, sizeof b, "STALL i=%d stage=%d sub=%d\n",
+                                     (int) i, g_diagStage, g_diagSub);
+                    if (n > 0) diagWriteAll(g_diagFd, b, (size_t) n);
+                    s_stallAt = i;
+                }
+            }
+            // The game's crash SDK (and later phases of the game - login,
+            // loading, a match start) re-installs SIGSEGV repeatedly, so the
+            // reclaim runs at 10 ms for the WHOLE life of the process. The
+            // cadence must stay tight: a guarded fault that lands while the
+            // SDK is the current handler is swallowed and re-executed forever
+            // (stuck scan thread, houdini-style fault dump flooding logcat).
+            usleep(10000);
         }
     }
 }
@@ -383,6 +468,157 @@ Java_com_gotoubun_Floating_ClearLog(JNIEnv *env, jobject thiz) {
     diagWriteAll(g_diagFd, hdr, strlen(hdr));
     return JNI_TRUE;
 }
+
+// --------------------------------------------------------------------------- //
+// Memory page: local pawn health read through the engine layer. The read
+// makes one managed call, so the UI thread is attached first and the whole
+// walk runs inside the fault guard - a fault disables the engine instead of
+// taking the process down (the same contract as the draw path).
+// --------------------------------------------------------------------------- //
+JNIEXPORT jstring
+JNICALL
+Java_com_gotoubun_Floating_MemLocalHealth(JNIEnv *env, jobject thiz) {
+    char buf[256];
+    if (!bInitDone.load()) {
+        snprintf(buf, sizeof buf, "LOCAL: engine not ready");
+        return env->NewStringUTF(buf);
+    }
+    if (g_engineFaulted.load()) {
+        snprintf(buf, sizeof buf, "LOCAL: engine faulted (disabled)");
+        return env->NewStringUTF(buf);
+    }
+
+    std::string out = "LOCAL: no pawn (not in a match?)";
+    auto read = [&]() {
+        uintptr_t pawn = MemOps::LocalPawn();
+        if (!pawn) {
+            out = "LOCAL: no pawn (not in a match?)";
+            return;
+        }
+        float cur = 0.0f, max = 0.0f;
+        if (!MemOps::ReadHealth(pawn, &cur, &max)) {
+            out = "LOCAL: health fields unresolved";
+            return;
+        }
+        snprintf(buf, sizeof buf, "LOCAL HP: %.0f / %.0f | god=%s",
+                 cur, max, g_cfg.mem_godmode.load() ? "on" : "off");
+        out = buf;
+    };
+
+    Il2CppEnsureAttached();
+    bool ok = true;
+    if (g_useDirect) ok = g_direct.Guarded(read);
+    else read();
+    if (!ok) {
+        // One fault is enough: the runtime can be left with a held lock.
+        LOGW("mem local read faulted - engine disabled");
+        g_engineFaulted = true;
+        bInitDone = false;
+        out = "LOCAL: fault while reading (engine disabled)";
+    }
+    return env->NewStringUTF(out.c_str());
+}
+
+// Memory page: restore the local pawn to full health. Same guard contract as
+// the read above; returns false (instead of writing) when nothing validated.
+JNIEXPORT jboolean
+JNICALL
+Java_com_gotoubun_Floating_MemHealLocal(JNIEnv *env, jobject thiz) {
+    if (!bInitDone.load() || g_engineFaulted.load())
+        return JNI_FALSE;
+
+    bool healed = false;
+    auto heal = [&]() {
+        uintptr_t pawn = MemOps::LocalPawn();
+        if (pawn)
+            healed = MemOps::Heal(pawn);
+    };
+
+    Il2CppEnsureAttached();
+    bool ok = true;
+    if (g_useDirect) ok = g_direct.Guarded(heal);
+    else heal();
+    if (!ok) {
+        LOGW("mem heal faulted - engine disabled");
+        g_engineFaulted = true;
+        bInitDone = false;
+        return JNI_FALSE;
+    }
+    return healed ? JNI_TRUE : JNI_FALSE;
+}
+
+// Memory page: account id of the local pawn through the resolved getter. One
+// managed call, so the same attach + fault guard contract as the health read.
+JNIEXPORT jstring
+JNICALL
+Java_com_gotoubun_Floating_MemPlayerId(JNIEnv *env, jobject thiz) {
+    if (!bInitDone.load())
+        return env->NewStringUTF("ID: engine not ready");
+    if (g_engineFaulted.load())
+        return env->NewStringUTF("ID: engine faulted (disabled)");
+
+    unsigned long long id = 0;
+    auto read = [&]() {
+        uintptr_t pawn = MemOps::LocalPawn();
+        if (pawn)
+            id = MemOps::PlayerId(pawn);
+    };
+
+    Il2CppEnsureAttached();
+    bool ok = true;
+    if (g_useDirect) ok = g_direct.Guarded(read);
+    else read();
+    if (!ok) {
+        LOGW("mem player id faulted - engine disabled");
+        g_engineFaulted = true;
+        bInitDone = false;
+        return env->NewStringUTF("ID: fault while reading (engine disabled)");
+    }
+
+    char buf[80];
+    if (id)
+        snprintf(buf, sizeof buf, "ID: %llu", id);
+    else
+        snprintf(buf, sizeof buf, "ID: unavailable (no pawn / unresolved)");
+    return env->NewStringUTF(buf);
+}
+
+// Memory page: compact list of the feature flags the engine is running with.
+// Plain atomic reads only - no managed call, safe from the UI thread at any
+// time. This is the internal check that a toggle really reached the engine.
+JNIEXPORT jstring
+JNICALL
+Java_com_gotoubun_Floating_FeatureStatus(JNIEnv *env, jobject thiz) {
+    std::string feats;
+    auto add = [&](const char *name, bool on) {
+        if (!on) return;
+        if (!feats.empty()) feats += ",";
+        feats += name;
+    };
+    add("line", g_cfg.esp_line.load() != 0);
+    add("box", g_cfg.esp_box.load() != 0);
+    add("hp", g_cfg.esp_health.load() != 0);
+    add("name", g_cfg.esp_name.load() != 0);
+    add("dist", g_cfg.esp_distance.load() != 0);
+    add("skel", g_cfg.esp_skel.load() != 0);
+    add("team", g_cfg.esp_teamid.load() != 0);
+    add("alert", g_cfg.esp_alert.load() != 0);
+    add("prox", g_cfg.esp_prox.load() != 0);
+    add("corners", g_cfg.esp_corners.load() != 0);
+    if (feats.empty()) feats = "none";
+
+    char buf[320];
+    snprintf(buf, sizeof buf,
+             "FEATURES master=%s | %s | aim=%s fov=%d smooth=%d | god=%s | drawn=%d",
+             g_cfg.esp_enable.load() ? "on" : "off",
+             feats.c_str(),
+             g_cfg.aim_aimbot.load() ? "on" : "off",
+             g_cfg.aim_size.load(),
+             g_cfg.aim_smooth.load(),
+             g_cfg.mem_godmode.load() ? "on" : "off",
+             (int) g_espPawns.load());
+    return env->NewStringUTF(buf);
+}
 }
 void native_onSendConfig(JNIEnv *env, jobject thiz, jstring s, jstring v) {
     const char *config = env->GetStringUTFChars(s, 0);
@@ -426,7 +662,12 @@ int Register1(JNIEnv *env) {
                                  {"Status",       "()Ljava/lang/String;",                   (void *) Java_com_gotoubun_Floating_Status},
                                  {"MemoryStatus", "()Ljava/lang/String;",                   (void *) Java_com_gotoubun_Floating_MemoryStatus},
                                  {"Report",       "()Ljava/lang/String;",                   (void *) Java_com_gotoubun_Floating_Report},
-                                 {"ClearLog",     "()Z",                                    (void *) Java_com_gotoubun_Floating_ClearLog}};
+                                 {"ClearLog",     "()Z",                                    (void *) Java_com_gotoubun_Floating_ClearLog},
+                                 // Memory page: local health read/write + feature list.
+                                 {"MemLocalHealth", "()Ljava/lang/String;",                 (void *) Java_com_gotoubun_Floating_MemLocalHealth},
+                                 {"MemHealLocal",   "()Z",                                   (void *) Java_com_gotoubun_Floating_MemHealLocal},
+                                 {"MemPlayerId",    "()Ljava/lang/String;",                 (void *) Java_com_gotoubun_Floating_MemPlayerId},
+                                 {"FeatureStatus",  "()Ljava/lang/String;",                 (void *) Java_com_gotoubun_Floating_FeatureStatus}};
 
 
     jclass clazz = env->FindClass("com/gotoubun/Floating");

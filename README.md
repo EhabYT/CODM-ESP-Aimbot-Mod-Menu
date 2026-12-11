@@ -31,8 +31,11 @@ This project was been shared on a telegram group, I will reshare here publicly s
   is still targeted: the aimbot and both target modes project an estimated head height
   above the root instead of dropping the target
 - FOV ring driven by the FOV Radius slider in both target modes
-- Colors tab (accent theme + 7-colour ESP palette) and Memory tab (live engine
-  state + heap use, refresh / copy / dump report / clear crash log actions)
+- Five-tab layout `Home | ESP | Aimbot | Memory | Settings`: the **Settings**
+  tab carries the Colors section (accent theme + 7-colour ESP palette) and, after
+  login, the Key System section (status, expiry, HWID, log out); the **Memory**
+  tab carries live engine state, report actions and real local-player memory
+  operations (health read / heal / god mode, account data reset)
 - ESP draw range slider, corner-box style and snapline start (top / middle / bottom)
 - Box thickness (1-5) and ESP text size (6-14) sliders
 - `RESET MENU POSITION` recovers a panel or icon that was dragged off screen
@@ -48,18 +51,20 @@ This project was been shared on a telegram group, I will reshare here publicly s
 
 # Menu screens
 
-| Key tab (activation) | ESP tab | Colors tab |
+| Home tab (activation) | ESP tab | Aimbot tab |
 |---|---|---|
-| ![Key tab](docs/images/menu-key.png) | ![ESP tab](docs/images/menu-esp.png) | ![Colors tab](docs/images/menu-colors.png) |
+| ![Key tab](docs/images/menu-key.png) | ![ESP tab](docs/images/menu-esp.png) | ![AIM tab](docs/images/menu-aim.png) |
 
-| AIM tab | Memory tab (state + report) | Settings tab |
+| Memory tab (state + report) | Settings tab (colors + key system) | |
 |---|---|---|
-| ![AIM tab](docs/images/menu-aim.png) | ![Memory tab](docs/images/menu-memory.png) | ![Settings tab](docs/images/menu-settings.png) |
+| ![Memory tab](docs/images/menu-memory.png) | ![Settings tab](docs/images/menu-settings.png) | ![Colors section](docs/images/menu-colors.png) |
 
-The tab row is `Key | ESP | Colors | AIM | Memory | Settings` and scrolls sideways when
+The tab row is `Home | ESP | Aimbot | Memory | Settings` and scrolls sideways when
 the panel is too narrow. The panel starts at a fixed position and grows downwards with
 the selected page (short pages end after their last row, long pages stop at the screen
-edge and scroll).
+edge and scroll). While no key is accepted only **Home** is reachable - it shows the
+activation card (key input, paste, activate, HWID); after login **Home** shows the
+license status and the Key System section moves into **Settings**.
 
 The lower half of the **ESP** page holds the tuning controls:
 
@@ -71,9 +76,9 @@ The lower half of the **ESP** page holds the tuning controls:
 * `Text Size` - size of the distance and name labels (6-14).
 * `Snapline Start` - where the snaplines begin: top, middle or bottom of the screen.
 
-The **Colors** tab has two independent settings: the accent colour of the menu itself
-and the colour used for snaplines, boxes and the skeleton. Both cycle through their
-palettes on tap.
+The **Colors** section (in the **Settings** tab) has two independent settings: the accent
+colour of the menu itself and the colour used for snaplines, boxes and the skeleton. Both
+cycle through their palettes on tap.
 
 The **Settings** tab carries a live line that reports the state of the native side:
 
@@ -89,8 +94,23 @@ The **Memory** tab reports the same native state in more detail plus the JVM hea
 and has four actions: `REFRESH` re-reads the state, `COPY` puts the full report on
 the clipboard, `DUMP` writes `chitoge_report.txt` (engine, resolver counters,
 resolved config and preferences) next to the crash log, and `CLEAR CRASH LOG`
-truncates the crash record through the native descriptor. The report can be pulled
-without root:
+truncates the crash record through the native descriptor. Below that it carries the
+real memory operations, all of them pointer-validated inside the engine layer:
+
+* **local health line** - the local pawn's `cur / max` health read straight from
+  `AttackableTargetInfo` through the resolved offsets (refreshes while the page is
+  on screen),
+* `READ HP` / `HEAL FULL` - one fresh read, or write `max` back into the health
+  slot (`MemLocalHealth` / `MemHealLocal` JNI entry points, guarded by the same
+  `sigsetjmp` fault guard as the draw path),
+* **God Mode (hold full health)** - the aim worker re-applies max health on every
+  tick while the switch is on; switching it off simply stops the writes,
+* **FEATURES line** - the feature flags the native engine is actually running
+  (`FeatureStatus`), so a toggle can be proven to have reached the engine,
+* `RESET ACCOUNT DATA` - removes the local key, saved config and preset from the
+  device and re-locks the menu.
+
+The report can be pulled without root:
 
 ```
 adb pull /sdcard/Android/data/com.activision.callofduty.shooter/files/chitoge_report.txt
@@ -420,7 +440,7 @@ flowchart TD
     M -- "no" --> X
     M -- "yes" --> S["setActivated()<br/>activated=1 + timestamp"]
     S --> P["PushSavedConfig() → native"]
-    P --> U["Tabs 1-3 unlocked<br/>30-day license"]
+    P --> U["All tabs unlocked<br/>30-day license (status in Settings)"]
 ```
 
 # Credits

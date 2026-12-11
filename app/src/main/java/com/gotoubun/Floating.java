@@ -68,6 +68,10 @@ public class Floating extends Service {
     TextView statusLine;
     TextView memoryLine;
     TextView memPathLine;
+    // Memory page: local pawn health read straight from game memory, and the
+    // compact list of feature flags the native engine is running with.
+    TextView memLocalLine;
+    TextView featureLine;
     long lastStatusUpdate = 0;
     float density;
 
@@ -81,7 +85,9 @@ public class Floating extends Service {
 
     SharedPreferences configPrefs;
 
-    String[] listTab = new String[]{"Key", "ESP", "Colors", "AIM", "Memory", "Settings"};
+    // Tab row. Settings carries the Colors section and, after login, the Key
+    // System section; the Aimbot tab sits directly next to ESP.
+    String[] listTab = new String[]{"Home", "ESP", "Aimbot", "Memory", "Settings"};
     LinearLayout[] pageLayouts = new LinearLayout[listTab.length];
     // Single shared ScrollView for every page (see CreateLayout: four stacked
     // ScrollViews each claimed a quarter of the panel).
@@ -131,6 +137,14 @@ public class Floating extends Service {
     private native String Report();
     // Truncates the crash record through the native descriptor.
     private native boolean ClearLog();
+    // Memory page: local pawn health (read) and full-heal (write) through the
+    // engine layer. Both validate every pointer before touching memory.
+    private native String MemLocalHealth();
+    private native boolean MemHealLocal();
+    // Account id of the local pawn, read through the resolved getter.
+    private native String MemPlayerId();
+    // Compact list of the feature flags the native engine is actually running.
+    private native String FeatureStatus();
 //public static native void DrawOn(ESPView espView, Canvas canvas);
 	
     public static native void onCanvasDraw(Canvas canvas, int w, int h, float d);
@@ -334,10 +348,162 @@ public class Floating extends Service {
         }
 	
 
+    // ------------------------------------------------------------------ //
+    // Page builders: one method per tab. The tab row is
+    //   Home | ESP | Aimbot | Memory | Settings
+    // Settings carries the Colors section and, after login, the Key System
+    // section. Page index and runtime binding of a section stay together so
+    // a control and the engine key it drives can never drift apart.
+    // ------------------------------------------------------------------ //
     void AddFeatures() {
-        // ----- Page 1: ESP -----
-        AddHeader(1, "ESP VISUALS");
+        AddHomePage();
+        AddEspPage();
+        AddAimbotPage();
+        AddMemoryPage();
+        AddSettingsPage();
+        PushSavedConfig();
+    }
 
+    // ----- Page 0: Home - activation card while locked, status card after login ----- //
+    void AddHomePage() {
+        if (isActivated()) {
+            AddHeader(0, "HOME");
+            TextView licenseCard = new TextView(this);
+            licenseCard.setGravity(Gravity.CENTER);
+            licenseCard.setTypeface(null, Typeface.BOLD);
+            licenseCard.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.f);
+            licenseCard.setPadding(convertSizeToDp(10), convertSizeToDp(6), convertSizeToDp(10), convertSizeToDp(6));
+            renderLicenseStatus(licenseCard);
+            pageLayouts[0].addView(licenseCard);
+
+            AddCenteredText(0, "KEY SYSTEM: open the Settings tab for license status, expiry, HWID and key management", 9, Typeface.BOLD, "#FF9A9AA5");
+            AddCenteredText(0, "Every switch, slider and button reaches the engine the moment it moves", 9, Typeface.BOLD, "#FF9A9AA5");
+            AddCenteredText(0, "SYSTEM: PMods 1.0.57 |" + screenWidth + "x" + screenHeight + " | " + screenDpi + "dpi | FPS target 60 | PING n/a (offline)", 9, Typeface.BOLD, "#FF5A5A66");
+            return;
+        }
+
+        // Locked: the activation card lives on Home until a valid key exists.
+        AddHeader(0, "ACTIVATION");
+        AddCenteredText(0, "Enter the 16-char key to unlock ESP & AIM", 10, Typeface.BOLD, "#FF9A9AA5");
+
+        final TextView keyStatus = new TextView(this);
+        keyStatus.setGravity(Gravity.CENTER);
+        keyStatus.setTypeface(null, Typeface.BOLD);
+        keyStatus.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.f);
+        keyStatus.setPadding(convertSizeToDp(10), convertSizeToDp(6), convertSizeToDp(10), convertSizeToDp(6));
+        renderLicenseStatus(keyStatus);
+        pageLayouts[0].addView(keyStatus);
+
+        final EditText keyInput = new EditText(this);
+        keyInput.setHint("XXXX-XXXX-XXXX-XXXX");
+        keyInput.setSingleLine(true);
+        keyInput.setFilters(new InputFilter[]{new InputFilter.AllCaps(), new InputFilter.LengthFilter(19)});
+        keyInput.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.f);
+        keyInput.setTextColor(Color.parseColor("#FFFFFFFF"));
+        keyInput.setHintTextColor(Color.parseColor("#FF6A6A78"));
+        keyInput.setGravity(Gravity.CENTER);
+        keyInput.setPadding(convertSizeToDp(12), convertSizeToDp(6), convertSizeToDp(12), convertSizeToDp(6));
+        keyInput.setFocusable(true);
+        keyInput.setFocusableInTouchMode(true);
+        GradientDrawable inputBg = new GradientDrawable();
+        inputBg.setColor(Color.parseColor("#FF101014"));
+        inputBg.setCornerRadius(convertSizeToDp(8));
+        inputBg.setStroke(Math.max(1, convertSizeToDp(1)), (accentColor & 0x00FFFFFF) | 0x55000000);
+        keyInput.setBackground(inputBg);
+        pageLayouts[0].addView(keyInput);
+
+        // [PASTE KEY] + [ACTIVATE / LOGIN] full-width row, equal weights.
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnRow.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        btnRow.setPadding(0, convertSizeToDp(8), 0, 0);
+
+        Button pasteBtn = MakeButton("PASTE KEY", "#FFF2F2F5", "#FF262A34", 11.f);
+        LinearLayout.LayoutParams pasteLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        pasteLp.rightMargin = convertSizeToDp(5);
+        pasteBtn.setLayoutParams(pasteLp);
+        pasteBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    try {
+                        android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                        if (cm != null && cm.hasPrimaryClip() && cm.getPrimaryClip().getItemCount() > 0) {
+                            CharSequence pasted = cm.getPrimaryClip().getItemAt(0).coerceToText(Floating.this);
+                            if (pasted != null) keyInput.setText(pasted.toString().trim());
+                        }
+                    } catch (Exception ex) {
+                        ex.printStackTrace();
+                    }
+                }
+            });
+
+        Button activateBtn = MakeButton("ACTIVATE / LOGIN", "#FF1A1D24", String.format(java.util.Locale.US, "#%08X", accentColor), 11.f);
+        LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        btnLp.leftMargin = convertSizeToDp(5);
+        activateBtn.setLayoutParams(btnLp);
+        activateBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    String entered = keyInput.getText().toString();
+                    if (validateKey(entered)) {
+                        setActivated(entered);
+                        keyInput.setText("");
+                        setMenuFocusable(false);
+                        // Rebuild: the Key System panel moves into Settings, the
+                        // locked tabs unlock and the saved values reach native.
+                        PushSavedConfig(); // now unlocked: real values reach native
+                        RestartMenu();
+                        Toast.makeText(Floating.this, "Key accepted - features unlocked", Toast.LENGTH_SHORT).show();
+                        SelectTab(1);
+                    } else {
+                        keyStatus.setText("STATUS: INVALID KEY");
+                        keyStatus.setTextColor(Color.parseColor("#FFFF6B6B"));
+                        Toast.makeText(Floating.this, "Invalid key", Toast.LENGTH_SHORT).show();
+                    }
+                }
+            });
+
+        btnRow.addView(pasteBtn);
+        btnRow.addView(activateBtn);
+        pageLayouts[0].addView(btnRow);
+
+        // Hardware id line + copy button (used to bind a key to this device).
+        TextView hwidText = new TextView(this);
+        hwidText.setText("HWID: " + getHwid());
+        hwidText.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9.f);
+        hwidText.setTextColor(Color.parseColor("#FF9A9AA5"));
+        hwidText.setGravity(Gravity.CENTER);
+        hwidText.setPadding(convertSizeToDp(10), convertSizeToDp(8), convertSizeToDp(10), convertSizeToDp(2));
+        pageLayouts[0].addView(hwidText);
+
+        Button copyHwidBtn = MakeButton("COPY HWID", "#FFF2F2F5", "#FF262A34", 11.f);
+        LinearLayout.LayoutParams hwidLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hwidLp.topMargin = convertSizeToDp(4);
+        copyHwidBtn.setLayoutParams(hwidLp);
+        copyHwidBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    copyToClipboard("HWID", getHwid());
+                    Toast.makeText(Floating.this, "HWID copied to clipboard", Toast.LENGTH_SHORT).show();
+                }
+            });
+        pageLayouts[0].addView(copyHwidBtn);
+
+        // Honest indicator: key verification runs on-device, no server exists.
+        TextView serverStatus = new TextView(this);
+        serverStatus.setText("SERVER: LOCAL CHECK (OFFLINE)");
+        serverStatus.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9.f);
+        serverStatus.setTextColor(Color.parseColor("#FF6A6A78"));
+        serverStatus.setGravity(Gravity.CENTER);
+        serverStatus.setPadding(convertSizeToDp(10), convertSizeToDp(6), convertSizeToDp(10), convertSizeToDp(2));
+        pageLayouts[0].addView(serverStatus);
+
+        AddCenteredText(0, "PMods | offline key check", 8, Typeface.BOLD, "#FF5A5A66");
+    }
+
+    // ----- Page 1: ESP ----- //
+    void AddEspPage() {
+        AddHeader(1, "ESP VISUALS");
         // Master switch: every ESP feature below is behind it.
         AddSwitch(1, "Enable Esp", getSavedBool("ESP::ENABLE", true), new CompoundButton.OnCheckedChangeListener() {
                 @Override
@@ -484,109 +650,91 @@ public class Floating extends Service {
                     UpdateConfiguration("ESP::LINESTART", checkedId);
                 }
             });
+    }
 
-        // ----- Page 2: Colors -----
-        AddHeader(2, "COLORS");
-        // ----- Accent color (theme) -----
-        AddText(2, "Accent Color :", 12, Typeface.BOLD, "#FF9A9AA5");
-        final String[] accentNames = new String[]{"YELLOW", "GOLD", "CYAN", "ROSE"};
-        final String[] accentHexes = new String[]{"#FFFFC800", "#FFFFD24A", "#FF4ADEDE", "#FFFF5C7A"};
-        final Button accentBtn = MakeButton(null, "#FFF2F2F5", "#FF262A34", 10.f);
-        accentBtn.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        final Runnable renderAccent = new Runnable() {
+    // ----- Page 2: Aimbot (directly next to ESP in the tab row) ----- //
+    void AddAimbotPage() {
+        AddHeader(2, "AIMBOT");
+        AddSwitch(2, "Aimbot Enable", getSavedBool("AIM::AIMBOT", false), new CompoundButton.OnCheckedChangeListener() {
                 @Override
-                public void run() {
-                    String cur;
-                    try {
-                        cur = configPrefs.getString("accent_hex", accentHexes[0]);
-                    } catch (Exception ex) {
-                        cur = accentHexes[0];
-                    }
-                    int idx = 0;
-                    for (int i = 0; i < accentHexes.length; i++) {
-                        if (accentHexes[i].equalsIgnoreCase(cur)) idx = i;
-                    }
-                    accentBtn.setText("ACCENT: " + accentNames[idx] + "  (tap to change)");
-                }
-            };
-        renderAccent.run();
-        accentBtn.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    String cur;
-                    try {
-                        cur = configPrefs.getString("accent_hex", accentHexes[0]);
-                    } catch (Exception ex) {
-                        cur = accentHexes[0];
-                    }
-                    int idx = 0;
-                    for (int i = 0; i < accentHexes.length; i++) {
-                        if (accentHexes[i].equalsIgnoreCase(cur)) idx = i;
-                    }
-                    int next = (idx + 1) % accentHexes.length;
-                    SharedPreferences.Editor ae = configPrefs.edit();
-                    ae.putString("accent_hex", accentHexes[next]);
-                    ae.apply();
-                    accentColor = Color.parseColor(accentHexes[next]);
-                    // Rebuild immediately so headers/tabs/seekbars pick up the new
-                    // accent; RestartMenu keeps the user on this tab.
-                    RestartMenu();
-                    Toast.makeText(Floating.this, "Accent applied", Toast.LENGTH_SHORT).show();
+                public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                    UpdateConfiguration("AIM::AIMBOT", isChecked ? 1 : 0);
                 }
             });
-        pageLayouts[2].addView(accentBtn);
 
-        // A few ready made themes.
-        AddCenteredText(2, "TAP THE BUTTON ABOVE TO CYCLE THE ACCENT COLOUR", 8, Typeface.BOLD, "#FF5A5A66");
-
-        // ESP drawing colour: line, box and skeleton use this value natively.
-        AddText(2, "ESP Color :", 12, Typeface.BOLD, "#FF9A9AA5");
-        final String[] espColorNames = new String[]{"RED", "GREEN", "CYAN", "YELLOW", "PINK", "ORANGE", "WHITE"};
-        final String[] espColorHexes = new String[]{"#FFFF3C3C", "#FF3CFF3C", "#FF3CFFFF", "#FFFFFF3C", "#FFFFC0CB", "#FFFF7D00", "#FFFFFFFF"};
-        final Button espColorBtn = MakeButton(null, "#FFF2F2F5", "#FF262A34", 10.f);
-        espColorBtn.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        final Runnable renderEspColor = new Runnable() {
+        AddSwitch(2, "FOV Ring", getSavedBool("AIM::FOVRING", true), new CompoundButton.OnCheckedChangeListener() {
                 @Override
-                public void run() {
-                    String cur;
-                    try {
-                        cur = configPrefs.getString("esp_color_hex", espColorHexes[0]);
-                    } catch (Exception ex) {
-                        cur = espColorHexes[0];
-                    }
-                    int idx = 0;
-                    for (int i = 0; i < espColorHexes.length; i++) {
-                        if (espColorHexes[i].equalsIgnoreCase(cur)) idx = i;
-                    }
-                    espColorBtn.setText("ESP: " + espColorNames[idx] + "  (tap to change)");
-                }
-            };
-        renderEspColor.run();
-        espColorBtn.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    String cur;
-                    try {
-                        cur = configPrefs.getString("esp_color_hex", espColorHexes[0]);
-                    } catch (Exception ex) {
-                        cur = espColorHexes[0];
-                    }
-                    int idx = 0;
-                    for (int i = 0; i < espColorHexes.length; i++) {
-                        if (espColorHexes[i].equalsIgnoreCase(cur)) idx = i;
-                    }
-                    int next = (idx + 1) % espColorHexes.length;
-                    configPrefs.edit().putString("esp_color_hex", espColorHexes[next]).apply();
-                    UpdateConfiguration("ESP::COLOR", Color.parseColor(espColorHexes[next]));
-                    renderEspColor.run();
-                    Toast.makeText(Floating.this, "ESP colour applied", Toast.LENGTH_SHORT).show();
+                public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                    UpdateConfiguration("AIM::FOVRING", isChecked ? 1 : 0);
                 }
             });
-        pageLayouts[2].addView(espColorBtn);
-        AddCenteredText(2, "APPLIES TO LINES, BOXES AND SKELETON", 8, Typeface.BOLD, "#FF5A5A66");
-        // ----- Page 4: Memory / diagnostics -----
-        AddHeader(4, "MEMORY & DIAGNOSTICS");
-        AddCenteredText(4, "Resolved state of the native side (refreshes every 2 s)", 9, Typeface.BOLD, "#FF9A9AA5");
+
+        AddSeekbar(2, "Smoothness", 0, 100, getSavedInt("AIM::SMOOTH", 20), "", "%", new SeekBar.OnSeekBarChangeListener() {
+                @Override
+                public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                    UpdateConfiguration("AIM::SMOOTH", progress);
+                }
+
+                @Override
+                public void onStartTrackingTouch(SeekBar seekBar) {
+                }
+
+                @Override
+                public void onStopTrackingTouch(SeekBar seekBar) {
+                }
+            });
+
+        AddSwitch(2, "Visibility Check", getSavedBool("AIM::VISCHECK", false), new CompoundButton.OnCheckedChangeListener() {
+                @Override
+                public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                    UpdateConfiguration("AIM::VISCHECK", isChecked ? 1 : 0);
+                }
+            });
+
+        AddText(2, "Target Bone :", 12, Typeface.BOLD, "#FF9A9AA5");
+        AddRadioButton(2, new String[]{"Head", "Chest", "Body"}, getSavedInt("AIM::LOCATION", 0), new RadioGroup.OnCheckedChangeListener() {
+                @Override
+                public void onCheckedChanged(RadioGroup group, int checkedId) {
+                    UpdateConfiguration("AIM::LOCATION", checkedId);
+                }
+            });
+
+        AddText(2, "Target Mode :", 12, Typeface.BOLD, "#FF9A9AA5");
+        AddRadioButton(2, new String[]{"Closest To Distance", "Inside POV"}, getSavedInt("AIM::TARGET", 0), new RadioGroup.OnCheckedChangeListener() {
+                @Override
+                public void onCheckedChanged(RadioGroup group, int checkedId) {
+                    UpdateConfiguration("AIM::TARGET", checkedId);
+                }
+            });
+
+        AddSeekbar(2, "FOV Radius", 0, 500, getSavedInt("AIM::SIZE", 0), "", "", new SeekBar.OnSeekBarChangeListener() {
+                @Override
+                public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                    UpdateConfiguration("AIM::SIZE", progress);
+                }
+
+                @Override
+                public void onStartTrackingTouch(SeekBar seekBar) {
+                }
+
+                @Override
+                public void onStopTrackingTouch(SeekBar seekBar) {
+                }
+            });
+
+        AddText(2, "Trigger Mode :", 12, Typeface.BOLD, "#FF9A9AA5");
+        AddRadioButton(2, new String[]{"None", "Shooting", "Scoping"}, getSavedInt("AIM::TRIGGER", 0), new RadioGroup.OnCheckedChangeListener() {
+                @Override
+                public void onCheckedChanged(RadioGroup group, int checkedId) {
+                    UpdateConfiguration("AIM::TRIGGER", checkedId);
+                }
+            });
+    }
+
+    // ----- Page 3: Memory - real memory actions plus the diagnostics ----- //
+    void AddMemoryPage() {
+        AddHeader(3, "MEMORY & DIAGNOSTICS");
+        AddCenteredText(3, "Resolved state of the native side (refreshes every 2 s)", 9, Typeface.BOLD, "#FF9A9AA5");
         memoryLine = new TextView(this);
         memoryLine.setGravity(Gravity.CENTER);
         memoryLine.setTypeface(null, Typeface.BOLD);
@@ -594,7 +742,7 @@ public class Floating extends Service {
         memoryLine.setTextColor(Color.parseColor("#FF8A8F98"));
         memoryLine.setPadding(convertSizeToDp(10), convertSizeToDp(4), convertSizeToDp(10), convertSizeToDp(4));
         memoryLine.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        pageLayouts[4].addView(memoryLine);
+        pageLayouts[3].addView(memoryLine);
 
         // Actions on the diagnostics page: refresh the state, copy the full
         // report, or write it next to the crash log for adb pull (no root).
@@ -644,7 +792,7 @@ public class Floating extends Service {
                 }
             });
         memRow.addView(dumpReportBtn);
-        pageLayouts[4].addView(memRow);
+        pageLayouts[3].addView(memRow);
 
         memPathLine = new TextView(this);
         memPathLine.setGravity(Gravity.CENTER);
@@ -653,7 +801,7 @@ public class Floating extends Service {
         memPathLine.setPadding(convertSizeToDp(10), convertSizeToDp(2), convertSizeToDp(10), convertSizeToDp(2));
         memPathLine.setMaxLines(2);
         memPathLine.setText("REPORT: tap DUMP to write chitoge_report.txt");
-        pageLayouts[4].addView(memPathLine);
+        pageLayouts[3].addView(memPathLine);
 
         Button clearLogBtn = MakeButton("CLEAR CRASH LOG", "#FFFF6B6B", "#FF262A34", 10.f);
         LinearLayout.LayoutParams clearLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -671,91 +819,139 @@ public class Floating extends Service {
                     Toast.makeText(Floating.this, ok ? "Crash log cleared" : "Log not open", Toast.LENGTH_SHORT).show();
                 }
             });
-        pageLayouts[4].addView(clearLogBtn);
+        pageLayouts[3].addView(clearLogBtn);
 
-        AddCenteredText(4, "Crash record: /sdcard/Android/data/com.activision.callofduty.shooter/files/chitoge_diag.log", 8, Typeface.BOLD, "#FF5A5A66");
-        AddCenteredText(4, "Pull report: adb pull /sdcard/Android/data/com.activision.callofduty.shooter/files/chitoge_report.txt", 8, Typeface.BOLD, "#FF5A5A66");
-        AddCenteredText(4, "Logs: adb logcat -s Chitoge:I Chitoge-Il2Cpp:I Chitoge-Il2CppDirect:I PMods:I", 8, Typeface.BOLD, "#FF5A5A66");
-        // ----- Page 1: Aim Menu -----
-        AddHeader(3, "AIMBOT");
-        AddSwitch(3, "Aimbot Enable", getSavedBool("AIM::AIMBOT", false), new CompoundButton.OnCheckedChangeListener() {
+        AddCenteredText(3, "Crash record: /sdcard/Android/data/com.activision.callofduty.shooter/files/chitoge_diag.log", 8, Typeface.BOLD, "#FF5A5A66");
+        AddCenteredText(3, "Pull report: adb pull /sdcard/Android/data/com.activision.callofduty.shooter/files/chitoge_report.txt", 8, Typeface.BOLD, "#FF5A5A66");
+        AddCenteredText(3, "Logs: adb logcat -s Chitoge:I Chitoge-Il2Cpp:I Chitoge-Il2CppDirect:I PMods:I", 8, Typeface.BOLD, "#FF5A5A66");
+
+        // ----- Local player memory: real reads/writes through the engine layer ----- //
+        AddHeader(3, "LOCAL PLAYER MEMORY");
+        memLocalLine = new TextView(this);
+        memLocalLine.setGravity(Gravity.CENTER);
+        memLocalLine.setTypeface(null, Typeface.BOLD);
+        memLocalLine.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9.f);
+        memLocalLine.setTextColor(Color.parseColor("#FF8A8F98"));
+        memLocalLine.setPadding(convertSizeToDp(10), convertSizeToDp(4), convertSizeToDp(10), convertSizeToDp(4));
+        memLocalLine.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        memLocalLine.setText("LOCAL: tap READ HP");
+        pageLayouts[3].addView(memLocalLine);
+
+        // God mode: the aim worker re-applies max health every tick while on.
+        AddSwitch(3, "God Mode (hold full health)", getSavedBool("MEM::GODMODE", false), new CompoundButton.OnCheckedChangeListener() {
                 @Override
                 public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
-                    UpdateConfiguration("AIM::AIMBOT", isChecked ? 1 : 0);
+                    UpdateConfiguration("MEM::GODMODE", isChecked ? 1 : 0);
+                    updateMemLocalLine();
                 }
             });
 
-        AddSwitch(3, "FOV Ring", getSavedBool("AIM::FOVRING", true), new CompoundButton.OnCheckedChangeListener() {
+        LinearLayout hpRow = new LinearLayout(this);
+        hpRow.setOrientation(LinearLayout.HORIZONTAL);
+        hpRow.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        hpRow.setPadding(0, convertSizeToDp(4), 0, convertSizeToDp(2));
+
+        Button readHpBtn = MakeButton("READ HP", "#FFF2F2F5", "#FF262A34", 10.f);
+        LinearLayout.LayoutParams readLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        readLp.rightMargin = convertSizeToDp(4);
+        readHpBtn.setLayoutParams(readLp);
+        readHpBtn.setOnClickListener(new View.OnClickListener() {
                 @Override
-                public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
-                    UpdateConfiguration("AIM::FOVRING", isChecked ? 1 : 0);
+                public void onClick(View v) {
+                    updateMemLocalLine(true);
                 }
             });
+        hpRow.addView(readHpBtn);
 
-        AddSeekbar(3, "Smoothness", 0, 100, getSavedInt("AIM::SMOOTH", 20), "", "%", new SeekBar.OnSeekBarChangeListener() {
+        Button healBtn = MakeButton("HEAL FULL", "#FF1A1D24", String.format(java.util.Locale.US, "#%08X", accentColor), 10.f);
+        healBtn.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        healBtn.setOnClickListener(new View.OnClickListener() {
                 @Override
-                public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
-                    UpdateConfiguration("AIM::SMOOTH", progress);
-                }
-
-                @Override
-                public void onStartTrackingTouch(SeekBar seekBar) {
-                }
-
-                @Override
-                public void onStopTrackingTouch(SeekBar seekBar) {
-                }
-            });
-
-        AddSwitch(3, "Visibility Check", getSavedBool("AIM::VISCHECK", false), new CompoundButton.OnCheckedChangeListener() {
-                @Override
-                public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
-                    UpdateConfiguration("AIM::VISCHECK", isChecked ? 1 : 0);
+                public void onClick(View v) {
+                    boolean ok;
+                    try {
+                        ok = MemHealLocal();
+                    } catch (Throwable t) {
+                        ok = false;
+                    }
+                    Toast.makeText(Floating.this, ok ? "Health restored to max" : "Engine not ready / no pawn", Toast.LENGTH_SHORT).show();
+                    updateMemLocalLine(true);
                 }
             });
+        hpRow.addView(healBtn);
 
-        AddText(3, "Target Bone :", 12, Typeface.BOLD, "#FF9A9AA5");
-        AddRadioButton(3, new String[]{"Head", "Chest", "Body"}, getSavedInt("AIM::LOCATION", 0), new RadioGroup.OnCheckedChangeListener() {
+        // Account id of the local pawn: one real read through the resolved
+        // getter, then straight to the clipboard (a key binds to this id).
+        Button copyIdBtn = MakeButton("COPY ID", "#FFF2F2F5", "#FF262A34", 10.f);
+        copyIdBtn.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        copyIdBtn.setOnClickListener(new View.OnClickListener() {
                 @Override
-                public void onCheckedChanged(RadioGroup group, int checkedId) {
-                    UpdateConfiguration("AIM::LOCATION", checkedId);
+                public void onClick(View v) {
+                    String id;
+                    try {
+                        id = MemPlayerId();
+                    } catch (Throwable t) {
+                        id = null;
+                    }
+                    if (id == null || !id.startsWith("ID: ") || !Character.isDigit(id.charAt(4))) {
+                        Toast.makeText(Floating.this, id != null ? id : "ID read failed", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    copyToClipboard("Player ID", id.substring(4));
+                    Toast.makeText(Floating.this, id + " - copied", Toast.LENGTH_SHORT).show();
                 }
             });
+        hpRow.addView(copyIdBtn);
+        pageLayouts[3].addView(hpRow);
 
-        AddText(3, "Target Mode :", 12, Typeface.BOLD, "#FF9A9AA5");
-        AddRadioButton(3, new String[]{"Closest To Distance", "Inside POV"}, getSavedInt("AIM::TARGET", 0), new RadioGroup.OnCheckedChangeListener() {
+        AddCenteredText(3, "God mode re-applies max health every engine tick; switching it off simply stops the writes.", 8, Typeface.BOLD, "#FF5A5A66");
+
+        // ----- What the engine is actually running with ----- //
+        featureLine = new TextView(this);
+        featureLine.setGravity(Gravity.CENTER);
+        featureLine.setTypeface(null, Typeface.BOLD);
+        featureLine.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9.f);
+        featureLine.setTextColor(Color.parseColor("#FF8A8F98"));
+        featureLine.setPadding(convertSizeToDp(10), convertSizeToDp(4), convertSizeToDp(10), convertSizeToDp(4));
+        featureLine.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        featureLine.setText("FEATURES: tap REFRESH");
+        pageLayouts[3].addView(featureLine);
+        updateFeatureLine();
+
+        // ----- Account: local key + data removal ----- //
+        AddHeader(3, "ACCOUNT");
+        Button resetAccountBtn = MakeButton("RESET ACCOUNT DATA", "#FFFF6B6B", "#FF262A34", 10.f);
+        LinearLayout.LayoutParams accLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        accLp.topMargin = convertSizeToDp(4);
+        resetAccountBtn.setLayoutParams(accLp);
+        resetAccountBtn.setOnClickListener(new View.OnClickListener() {
                 @Override
-                public void onCheckedChanged(RadioGroup group, int checkedId) {
-                    UpdateConfiguration("AIM::TARGET", checkedId);
+                public void onClick(View v) {
+                    try {
+                        // Remove the local account material: key, license stamp,
+                        // saved feature values and the stored preset.
+                        SharedPreferences.Editor e = configPrefs.edit();
+                        e.clear();
+                        e.apply();
+                        getSharedPreferences("preset", MODE_PRIVATE).edit().clear().apply();
+                        // Not activated any more: every key now reaches native as 0.
+                        PushSavedConfig();
+                        Toast.makeText(Floating.this, "Account data removed - menu re-locked", Toast.LENGTH_SHORT).show();
+                        RestartMenu(); // rebuild: tabs lock, Home shows the activation card
+                    } catch (Exception ex) {
+                        ex.printStackTrace();
+                        Toast.makeText(Floating.this, "Reset failed", Toast.LENGTH_SHORT).show();
+                    }
                 }
             });
+        pageLayouts[3].addView(resetAccountBtn);
+        AddCenteredText(3, "Removes the local key, saved config and preset from this device and re-locks the menu.", 8, Typeface.BOLD, "#FF5A5A66");
+    }
 
-        AddSeekbar(3, "FOV Radius", 0, 500, getSavedInt("AIM::SIZE", 0), "", "", new SeekBar.OnSeekBarChangeListener() {
-                @Override
-                public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
-                    UpdateConfiguration("AIM::SIZE", progress);
-                }
-
-                @Override
-                public void onStartTrackingTouch(SeekBar seekBar) {
-                }
-
-                @Override
-                public void onStopTrackingTouch(SeekBar seekBar) {
-                }
-            });
-
-        AddText(3, "Trigger Mode :", 12, Typeface.BOLD, "#FF9A9AA5");
-        AddRadioButton(3, new String[]{"None", "Shooting", "Scoping"}, getSavedInt("AIM::TRIGGER", 0), new RadioGroup.OnCheckedChangeListener() {
-                @Override
-                public void onCheckedChanged(RadioGroup group, int checkedId) {
-                    UpdateConfiguration("AIM::TRIGGER", checkedId);
-                }
-            });
-
-        // ----- Page 2: Settings -----
-        AddHeader(3, "MENU SETTINGS");
-        AddSeekbar(5, "Menu Opacity", 30, 100, getSavedInt("menu_opacity", 100), "", "%", new SeekBar.OnSeekBarChangeListener() {
+    // ----- Page 4: Settings - menu settings, config, colors, key system ----- //
+    void AddSettingsPage() {
+        AddHeader(4, "MENU SETTINGS");
+        AddSeekbar(4, "Menu Opacity", 30, 100, getSavedInt("menu_opacity", 100), "", "%", new SeekBar.OnSeekBarChangeListener() {
                 @Override
                 public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
                     mainLayout.setAlpha((float) progress / 100.f);
@@ -771,7 +967,7 @@ public class Floating extends Service {
                 }
             });
 
-        AddSeekbar(5, "Icon Size", 50, 200, getSavedInt("icon_size", 100), "", "%", new SeekBar.OnSeekBarChangeListener() {
+        AddSeekbar(4, "Icon Size", 50, 200, getSavedInt("icon_size", 100), "", "%", new SeekBar.OnSeekBarChangeListener() {
                 @Override
                 public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
                     ViewGroup.LayoutParams iconParams = iconImg.getLayoutParams();
@@ -792,7 +988,7 @@ public class Floating extends Service {
                 }
             });
 
-        AddSeekbar(5, "Icon Opacity", 20, 100, getSavedInt("icon_opacity", 100), "", "%", new SeekBar.OnSeekBarChangeListener() {
+        AddSeekbar(4, "Icon Opacity", 20, 100, getSavedInt("icon_opacity", 100), "", "%", new SeekBar.OnSeekBarChangeListener() {
                 @Override
                 public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
                     iconLayout.setAlpha((float) progress / 100.f);
@@ -811,7 +1007,7 @@ public class Floating extends Service {
             });
 
         // ----- Config manager -----
-        AddText(5, "Config Manager :", 12, Typeface.BOLD, "#FF9A9AA5");
+        AddText(4, "Config Manager :", 12, Typeface.BOLD, "#FF9A9AA5");
 
         LinearLayout cfgRow = new LinearLayout(this);
         cfgRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -857,11 +1053,10 @@ public class Floating extends Service {
                 }
             });
         cfgRow.addView(resetBtn);
-        pageLayouts[5].addView(cfgRow);
-
+        pageLayouts[4].addView(cfgRow);
 
         // ----- UI scaling (density multiplier, applied on next menu build) -----
-        AddSeekbar(5, "UI Scale (applies next open)", 85, 115, getSavedInt("ui_scale", 100), "", "%", new SeekBar.OnSeekBarChangeListener() {
+        AddSeekbar(4, "UI Scale (applies next open)", 85, 115, getSavedInt("ui_scale", 100), "", "%", new SeekBar.OnSeekBarChangeListener() {
                 @Override
                 public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
                     UpdateConfiguration("ui_scale", progress);
@@ -875,9 +1070,6 @@ public class Floating extends Service {
                 public void onStopTrackingTouch(SeekBar seekBar) {
                 }
             });
-
-        // ----- System info -----
-        AddCenteredText(3, "SYSTEM: PMods 1.0.57 |" + screenWidth + "x" + screenHeight + " | " + screenDpi + "dpi | FPS target 60 | PING n/a (offline)", 9, Typeface.BOLD, "#FF5A5A66");
 
         // Recover the menu after it was dragged off-screen: icon back to the
         // right edge and the panel back to the middle of the display.
@@ -905,7 +1097,7 @@ public class Floating extends Service {
                     }
                 }
             });
-        pageLayouts[5].addView(resetPosBtn);
+        pageLayouts[4].addView(resetPosBtn);
 
         // Live state of the native side: the il2cpp host it resolved the
         // API from, whether the engine is ready and how many enemies the
@@ -917,110 +1109,152 @@ public class Floating extends Service {
         statusLine.setTextColor(Color.parseColor("#FF8A8F98"));
         statusLine.setPadding(convertSizeToDp(10), convertSizeToDp(4), convertSizeToDp(10), convertSizeToDp(4));
         statusLine.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        pageLayouts[5].addView(statusLine);
+        pageLayouts[4].addView(statusLine);
         updateStatusLine();
 
-        // ----- Activation (key system, tab 0) -----
-        final int keyPage = 0; // Activation tab is first now
-        AddHeader(keyPage, "ACTIVATION");
-        AddCenteredText(keyPage, "Enter the 16-char key to unlock ESP & AIM", 10, Typeface.BOLD, "#FF9A9AA5");
+        // ----- Colors (accent theme + the ESP drawing colour) ----- //
+        AddHeader(4, "COLORS");
+        AddText(4, "Accent Color :", 12, Typeface.BOLD, "#FF9A9AA5");
+        final String[] accentNames = new String[]{"YELLOW", "GOLD", "CYAN", "ROSE"};
+        final String[] accentHexes = new String[]{"#FFFFC800", "#FFFFD24A", "#FF4ADEDE", "#FFFF5C7A"};
+        final Button accentBtn = MakeButton(null, "#FFF2F2F5", "#FF262A34", 10.f);
+        accentBtn.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        final Runnable renderAccent = new Runnable() {
+                @Override
+                public void run() {
+                    String cur;
+                    try {
+                        cur = configPrefs.getString("accent_hex", accentHexes[0]);
+                    } catch (Exception ex) {
+                        cur = accentHexes[0];
+                    }
+                    int idx = 0;
+                    for (int i = 0; i < accentHexes.length; i++) {
+                        if (accentHexes[i].equalsIgnoreCase(cur)) idx = i;
+                    }
+                    accentBtn.setText("ACCENT: " + accentNames[idx] + "  (tap to change)");
+                }
+            };
+        renderAccent.run();
+        accentBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    String cur;
+                    try {
+                        cur = configPrefs.getString("accent_hex", accentHexes[0]);
+                    } catch (Exception ex) {
+                        cur = accentHexes[0];
+                    }
+                    int idx = 0;
+                    for (int i = 0; i < accentHexes.length; i++) {
+                        if (accentHexes[i].equalsIgnoreCase(cur)) idx = i;
+                    }
+                    int next = (idx + 1) % accentHexes.length;
+                    SharedPreferences.Editor ae = configPrefs.edit();
+                    ae.putString("accent_hex", accentHexes[next]);
+                    ae.apply();
+                    accentColor = Color.parseColor(accentHexes[next]);
+                    // Rebuild immediately so headers/tabs/seekbars pick up the new
+                    // accent; RestartMenu keeps the user on this tab.
+                    RestartMenu();
+                    Toast.makeText(Floating.this, "Accent applied", Toast.LENGTH_SHORT).show();
+                }
+            });
+        pageLayouts[4].addView(accentBtn);
 
-        final TextView keyStatus = new TextView(this);
+        AddCenteredText(4, "TAP THE BUTTON ABOVE TO CYCLE THE ACCENT COLOUR", 8, Typeface.BOLD, "#FF5A5A66");
+
+        // ESP drawing colour: line, box and skeleton use this value natively.
+        AddText(4, "ESP Color :", 12, Typeface.BOLD, "#FF9A9AA5");
+        final String[] espColorNames = new String[]{"RED", "GREEN", "CYAN", "YELLOW", "PINK", "ORANGE", "WHITE"};
+        final String[] espColorHexes = new String[]{"#FFFF3C3C", "#FF3CFF3C", "#FF3CFFFF", "#FFFFFF3C", "#FFFFC0CB", "#FFFF7D00", "#FFFFFFFF"};
+        final Button espColorBtn = MakeButton(null, "#FFF2F2F5", "#FF262A34", 10.f);
+        espColorBtn.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        final Runnable renderEspColor = new Runnable() {
+                @Override
+                public void run() {
+                    String cur;
+                    try {
+                        cur = configPrefs.getString("esp_color_hex", espColorHexes[0]);
+                    } catch (Exception ex) {
+                        cur = espColorHexes[0];
+                    }
+                    int idx = 0;
+                    for (int i = 0; i < espColorHexes.length; i++) {
+                        if (espColorHexes[i].equalsIgnoreCase(cur)) idx = i;
+                    }
+                    espColorBtn.setText("ESP: " + espColorNames[idx] + "  (tap to change)");
+                }
+            };
+        renderEspColor.run();
+        espColorBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    String cur;
+                    try {
+                        cur = configPrefs.getString("esp_color_hex", espColorHexes[0]);
+                    } catch (Exception ex) {
+                        cur = espColorHexes[0];
+                    }
+                    int idx = 0;
+                    for (int i = 0; i < espColorHexes.length; i++) {
+                        if (espColorHexes[i].equalsIgnoreCase(cur)) idx = i;
+                    }
+                    int next = (idx + 1) % espColorHexes.length;
+                    configPrefs.edit().putString("esp_color_hex", espColorHexes[next]).apply();
+                    UpdateConfiguration("ESP::COLOR", Color.parseColor(espColorHexes[next]));
+                    renderEspColor.run();
+                    Toast.makeText(Floating.this, "ESP colour applied", Toast.LENGTH_SHORT).show();
+                }
+            });
+        pageLayouts[4].addView(espColorBtn);
+        AddCenteredText(4, "APPLIES TO LINES, BOXES AND SKELETON", 8, Typeface.BOLD, "#FF5A5A66");
+
+        // ----- Key System (post-login: status, session, key management) ----- //
+        AddHeader(4, "KEY SYSTEM");
+        TextView keyStatus = new TextView(this);
         keyStatus.setGravity(Gravity.CENTER);
         keyStatus.setTypeface(null, Typeface.BOLD);
         keyStatus.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.f);
         keyStatus.setPadding(convertSizeToDp(10), convertSizeToDp(6), convertSizeToDp(10), convertSizeToDp(6));
         renderLicenseStatus(keyStatus);
-        pageLayouts[keyPage].addView(keyStatus);
+        pageLayouts[4].addView(keyStatus);
 
-        final EditText keyInput = new EditText(this);
-        keyInput.setHint("XXXX-XXXX-XXXX-XXXX");
-        keyInput.setSingleLine(true);
-        keyInput.setFilters(new InputFilter[]{new InputFilter.AllCaps(), new InputFilter.LengthFilter(19)});
-        keyInput.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.f);
-        keyInput.setTextColor(Color.parseColor("#FFFFFFFF"));
-        keyInput.setHintTextColor(Color.parseColor("#FF6A6A78"));
-        keyInput.setGravity(Gravity.CENTER);
-        keyInput.setPadding(convertSizeToDp(12), convertSizeToDp(6), convertSizeToDp(12), convertSizeToDp(6));
-        keyInput.setFocusable(true);
-        keyInput.setFocusableInTouchMode(true);
-        GradientDrawable inputBg = new GradientDrawable();
-        inputBg.setColor(Color.parseColor("#FF101014"));
-        inputBg.setCornerRadius(convertSizeToDp(8));
-        inputBg.setStroke(Math.max(1, convertSizeToDp(1)), (accentColor & 0x00FFFFFF) | 0x55000000);
-        keyInput.setBackground(inputBg);
-        pageLayouts[keyPage].addView(keyInput);
+        TextView keySession = new TextView(this);
+        keySession.setGravity(Gravity.CENTER);
+        keySession.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9.f);
+        keySession.setTextColor(Color.parseColor("#FF9A9AA5"));
+        keySession.setPadding(convertSizeToDp(10), convertSizeToDp(2), convertSizeToDp(10), convertSizeToDp(6));
+        long actMs = activationTime();
+        if (actMs > 0) {
+            java.text.DateFormat df = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT);
+            long expMs = actMs + LICENSE_DAYS * 24L * 60L * 60L * 1000L;
+            keySession.setText("SESSION: activated " + df.format(new Date(actMs))
+                    + "\nEXPIRES: " + df.format(new Date(expMs))
+                    + " (" + licenseDaysLeft() + " days left)");
+        } else {
+            keySession.setText("SESSION: activated (no expiry recorded)");
+        }
+        pageLayouts[4].addView(keySession);
 
-        // [PASTE KEY] + [ACTIVATE / LOGIN] full-width row, equal weights.
-        LinearLayout btnRow = new LinearLayout(this);
-        btnRow.setOrientation(LinearLayout.HORIZONTAL);
-        btnRow.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        btnRow.setPadding(0, convertSizeToDp(8), 0, 0);
-
-        Button pasteBtn = MakeButton("PASTE KEY", "#FFF2F2F5", "#FF262A34", 11.f);
-        LinearLayout.LayoutParams pasteLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        pasteLp.rightMargin = convertSizeToDp(5);
-        pasteBtn.setLayoutParams(pasteLp);
-        pasteBtn.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    try {
-                        android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-                        if (cm != null && cm.hasPrimaryClip() && cm.getPrimaryClip().getItemCount() > 0) {
-                            CharSequence pasted = cm.getPrimaryClip().getItemAt(0).coerceToText(Floating.this);
-                            if (pasted != null) keyInput.setText(pasted.toString().trim());
-                        }
-                    } catch (Exception ex) {
-                        ex.printStackTrace();
-                    }
-                }
-            });
-
-        Button activateBtn = MakeButton("ACTIVATE / LOGIN", "#FF1A1D24", String.format(java.util.Locale.US, "#%08X", accentColor), 11.f);
-        LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        btnLp.leftMargin = convertSizeToDp(5);
-        activateBtn.setLayoutParams(btnLp);
-        activateBtn.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    String entered = keyInput.getText().toString();
-                    if (validateKey(entered)) {
-                        setActivated(entered);
-                        PushSavedConfig(); // now unlocked: real values reach native
-                        renderLicenseStatus(keyStatus);
-                        keyInput.setText("");
-                        setMenuFocusable(false);
-                        // Unlock every tab (spec order: Activation -> Visuals -> Aim -> Settings).
-                        for (int i = 1; i < tabButtons.length; i++) {
-                            tabButtons[i].setVisibility(View.VISIBLE);
-                        }
-                        Toast.makeText(Floating.this, "Key accepted - features unlocked", Toast.LENGTH_SHORT).show();
-                        SelectTab(1);
-                    } else {
-                        keyStatus.setText("STATUS: INVALID KEY");
-                        keyStatus.setTextColor(Color.parseColor("#FFFF6B6B"));
-                        Toast.makeText(Floating.this, "Invalid key", Toast.LENGTH_SHORT).show();
-                    }
-                }
-            });
-
-        btnRow.addView(pasteBtn);
-        btnRow.addView(activateBtn);
-        pageLayouts[keyPage].addView(btnRow);
-
-        // Hardware id line + copy button (used to bind a key to this device).
+        // Hardware id: the value a key is bound to.
         TextView hwidText = new TextView(this);
         hwidText.setText("HWID: " + getHwid());
         hwidText.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9.f);
         hwidText.setTextColor(Color.parseColor("#FF9A9AA5"));
         hwidText.setGravity(Gravity.CENTER);
-        hwidText.setPadding(convertSizeToDp(10), convertSizeToDp(8), convertSizeToDp(10), convertSizeToDp(2));
-        pageLayouts[keyPage].addView(hwidText);
+        hwidText.setPadding(convertSizeToDp(10), convertSizeToDp(4), convertSizeToDp(10), convertSizeToDp(4));
+        pageLayouts[4].addView(hwidText);
 
-        Button copyHwidBtn = MakeButton("COPY HWID", "#FFF2F2F5", "#FF262A34", 11.f);
-        LinearLayout.LayoutParams hwidLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        hwidLp.topMargin = convertSizeToDp(4);
-        copyHwidBtn.setLayoutParams(hwidLp);
+        LinearLayout keyRow = new LinearLayout(this);
+        keyRow.setOrientation(LinearLayout.HORIZONTAL);
+        keyRow.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        keyRow.setPadding(0, convertSizeToDp(4), 0, convertSizeToDp(2));
+
+        Button copyHwidBtn = MakeButton("COPY HWID", "#FFF2F2F5", "#FF262A34", 10.f);
+        LinearLayout.LayoutParams copyHwidLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        copyHwidLp.rightMargin = convertSizeToDp(4);
+        copyHwidBtn.setLayoutParams(copyHwidLp);
         copyHwidBtn.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
@@ -1028,21 +1262,34 @@ public class Floating extends Service {
                     Toast.makeText(Floating.this, "HWID copied to clipboard", Toast.LENGTH_SHORT).show();
                 }
             });
-        pageLayouts[keyPage].addView(copyHwidBtn);
+        keyRow.addView(copyHwidBtn);
 
-        // Honest indicator: key verification runs on-device, no server exists.
-        TextView serverStatus = new TextView(this);
-        serverStatus.setText("SERVER: LOCAL CHECK (OFFLINE)");
-        serverStatus.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9.f);
-        serverStatus.setTextColor(Color.parseColor("#FF6A6A78"));
-        serverStatus.setGravity(Gravity.CENTER);
-        serverStatus.setPadding(convertSizeToDp(10), convertSizeToDp(6), convertSizeToDp(10), convertSizeToDp(2));
-        pageLayouts[keyPage].addView(serverStatus);
-
-        AddCenteredText(keyPage, "PMods | offline key check", 8, Typeface.BOLD, "#FF5A5A66");
-
-        PushSavedConfig();
+        Button logoutBtn = MakeButton("LOG OUT (REMOVE KEY)", "#FFFF6B6B", "#FF262A34", 10.f);
+        logoutBtn.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        logoutBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    try {
+                        SharedPreferences.Editor e = configPrefs.edit();
+                        e.remove("activated");
+                        e.remove("activation_key");
+                        e.remove("activation_time");
+                        e.apply();
+                        // Not activated any more: PushSavedConfig now sends 0 for
+                        // every feature, so the engine stops cleanly.
+                        PushSavedConfig();
+                        Toast.makeText(Floating.this, "Key removed - features locked", Toast.LENGTH_SHORT).show();
+                        RestartMenu(); // tabs lock, Home shows the activation card again
+                    } catch (Exception ex) {
+                        ex.printStackTrace();
+                    }
+                }
+            });
+        keyRow.addView(logoutBtn);
+        pageLayouts[4].addView(keyRow);
+        AddCenteredText(4, "The key is checked on-device; logging out stops every feature immediately.", 8, Typeface.BOLD, "#FF5A5A66");
     }
+
 
     private String getSaved(String key) {
         try {
@@ -1101,6 +1348,7 @@ public class Floating extends Service {
         UpdateConfiguration("AIM::FOVRING", getSavedBool("AIM::FOVRING", true) ? 1 : 0);
         UpdateConfiguration("AIM::SMOOTH", getSavedInt("AIM::SMOOTH", 20));
         UpdateConfiguration("AIM::VISCHECK", getSavedBool("AIM::VISCHECK", false) ? 1 : 0);
+        UpdateConfiguration("MEM::GODMODE", getSavedBool("MEM::GODMODE", false) ? 1 : 0);
     }
 
     // ---------- Offline activation key system ----------
@@ -1340,7 +1588,8 @@ public class Floating extends Service {
 
     void SelectTab(int curTab) {
         if (tabButtons == null || pageLayouts == null) return;
-        // Locked out: only the Activation tab is reachable until a valid key exists.
+        // Locked out: only Home (the activation card) is reachable until a
+        // valid key exists; Settings holds the Key System section after login.
         if (!isActivated() && curTab != 0) return;
         if (curTab < 0 || curTab >= tabButtons.length) return;
         if (curTab == lastSelectedPage) {
@@ -1370,7 +1619,7 @@ public class Floating extends Service {
     }
 
     /**
-     * Sizes the panel to the content of the selected tab. Short pages (Colors,
+     * Sizes the panel to the content of the selected tab. Short pages (Home,
      * Memory, Settings) end right after their last row instead of leaving a
      * clipped row at the border; long pages stop at the cap and scroll.
      */
@@ -1533,8 +1782,8 @@ public class Floating extends Service {
         headerLayout.setOnTouchListener(onTitleListener);
         textTitle.setOnTouchListener(onTitleListener);
 
-        // Six tabs do not fit into the panel width: the row scrolls sideways
-        // instead of clipping the last tab.
+        // The tab row can still exceed the panel width on narrow screens: it
+        // scrolls sideways instead of clipping the last tab.
         HorizontalScrollView tabScroll = new HorizontalScrollView(this);
         tabScroll.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, tabHeight));
         tabScroll.setHorizontalScrollBarEnabled(false);
@@ -1623,7 +1872,7 @@ public class Floating extends Service {
 
         ApplyUiPrefs();
 
-        // Locked out: only the Activation tab is visible; hide the rest.
+        // Locked out: only Home (the activation card) is visible; hide the rest.
         if (!isActivated()) {
             for (int i = 1; i < tabButtons.length; i++) {
                 tabButtons[i].setVisibility(View.GONE);
@@ -1866,6 +2115,49 @@ public class Floating extends Service {
         String current = memoryLine.getText().toString();
         if (st.equals(current)) return;
         memoryLine.setText(st);
+        // The two state lines below refresh with the same 2 s cadence.
+        updateFeatureLine();
+        updateMemLocalLine();
+    }
+
+    // Compact list of the flags the native engine is running with: proves a
+    // toggle actually reached the engine instead of only flipping in the UI.
+    void updateFeatureLine() {
+        if (featureLine == null) return;
+        String st;
+        try {
+            st = FeatureStatus();
+        } catch (Throwable t) {
+            st = "features unavailable";
+        }
+        if (st == null) st = "";
+        String current = featureLine.getText().toString();
+        if (st.equals(current)) return;
+        featureLine.setText(st);
+    }
+
+    // Local pawn health read from game memory. Only while the Memory page is
+    // actually on screen: the read costs one managed call into the runtime.
+    void updateMemLocalLine() {
+        updateMemLocalLine(false);
+    }
+
+    void updateMemLocalLine(boolean force) {
+        if (memLocalLine == null) return;
+        if (!force) {
+            if (lastSelectedPage != 3) return;
+            if (mainLayout == null || mainLayout.getVisibility() != View.VISIBLE) return;
+        }
+        String st;
+        try {
+            st = MemLocalHealth();
+        } catch (Throwable t) {
+            st = "local read failed: " + t;
+        }
+        if (st == null) st = "";
+        String current = memLocalLine.getText().toString();
+        if (st.equals(current)) return;
+        memLocalLine.setText(st);
     }
 
     // Full report text: native side plus device and preference snapshot. Used

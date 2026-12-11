@@ -45,6 +45,9 @@ struct ConfigFast {
     std::atomic<int> aim_fovring{0};
     std::atomic<int> aim_vischeck{0};
     std::atomic<int> aim_smooth{20};
+    // Memory page: keeps the local pawn at full health while enabled. Written
+    // by the aim worker every tick; switching it off stops the writes.
+    std::atomic<int> mem_godmode{0};
 };
 ConfigFast g_cfg;
 
@@ -75,6 +78,7 @@ void ConfigSync(const char *key, u_long value) {
     else if (!strcmp(key, "AIM::FOVRING")) g_cfg.aim_fovring = v;
     else if (!strcmp(key, "AIM::VISCHECK")) g_cfg.aim_vischeck = v;
     else if (!strcmp(key, "AIM::SMOOTH")) g_cfg.aim_smooth = v;
+    else if (!strcmp(key, "MEM::GODMODE")) g_cfg.mem_godmode = v;
 }
 
 // Every key the process will ever touch is created here. JNI_OnLoad runs
@@ -93,6 +97,7 @@ void SeedConfigKeys() {
         "ESP::ENABLE", "ESP::ALERT", "ESP::TEAMID",
         "AIM::AIMBOT", "AIM::LOCATION", "AIM::TARGET", "AIM::SIZE", "AIM::TRIGGER",
         "AIM::FOVRING", "AIM::SMOOTH", "AIM::VISCHECK", "AIM::KEYBIND",
+        "MEM::GODMODE",
         "icon_opacity", "icon_size", "menu_opacity", "ui_scale",
     };
     for (auto k : keys)
@@ -471,6 +476,107 @@ void *GetBaseWorldInstanceField() {
     return g_BaseWorldInstanceField;
 }
 
+// ---------------------------------------------------------------------------------------------- //
+// Local player memory access layer (Memory page). Every helper validates the
+// world, the pawn and the health storage before it reads or writes, and
+// reports failure instead of touching an address the resolver did not fill
+// in - a toggle on the Memory page must never take the process down.
+// ---------------------------------------------------------------------------------------------- //
+namespace MemOps {
+    // Current local pawn, or 0 when the engine is not ready or the pointers
+    // along the way do not validate.
+    uintptr_t LocalPawn() {
+        if (!bInitDone.load() || g_engineFaulted.load())
+            return 0;
+        uintptr_t gameOff = FieldAt("BaseWorld::m_Game");
+        if (!gameOff)
+            return 0;
+        void *world = 0;
+        EngineReadStaticField(GetBaseWorldInstanceField(), &world);
+        if (!world || !Tools::IsPtrValid(world))
+            return 0;
+        auto m_Game = *(uintptr_t *) ((uintptr_t) world + gameOff);
+        if (!m_Game || !Tools::IsPtrValid((void *) m_Game))
+            return 0;
+        auto getLocal = (uintptr_t (*)()) MethodAt("Gameplay::get_LocalPawn");
+        if (!getLocal)
+            return 0;
+        uintptr_t pawn = getLocal();          // managed call: needs an attached thread
+        return (pawn && Tools::IsPtrValid((void *) pawn)) ? pawn : 0;
+    }
+
+    // AttackableTargetInfo* of a pawn (the health storage), or 0 when any of
+    // the offsets is missing or the pointer does not validate.
+    uintptr_t HealthInfo(uintptr_t pawn) {
+        if (!pawn)
+            return 0;
+        const uintptr_t infoOff = FieldAt("AttackableTarget::m_AttackableInfo");
+        const uintptr_t hpOff = FieldAt("AttackableTargetInfo::m_Health");
+        const uintptr_t maxOff = FieldAt("AttackableTargetInfo::m_MaxHealth");
+        if (!infoOff || !hpOff || !maxOff)
+            return 0;
+        auto info = *(uintptr_t *) (pawn + infoOff);
+        if (!info || !Tools::IsPtrValid((void *) info))
+            return 0;
+        return info;
+    }
+
+    // Reads cur/max health. False when the fields are not resolved or the
+    // stored max is not a sane health value (uninitialised slot).
+    bool ReadHealth(uintptr_t pawn, float *cur, float *max) {
+        if (cur) *cur = 0.0f;
+        if (max) *max = 0.0f;
+        uintptr_t info = HealthInfo(pawn);
+        if (!info)
+            return false;
+        const uintptr_t hpOff = FieldAt("AttackableTargetInfo::m_Health");
+        const uintptr_t maxOff = FieldAt("AttackableTargetInfo::m_MaxHealth");
+        float maxHp = *(float *) (info + maxOff);
+        if (!(maxHp > 0.0f) || maxHp >= 1000000.0f)
+            return false;
+        if (max) *max = maxHp;
+        if (cur) *cur = *(float *) (info + hpOff);
+        return true;
+    }
+
+    // Writes a health value, clamped to [0, max]. False when nothing valid
+    // could be written, so the caller can report honestly.
+    bool WriteHealth(uintptr_t pawn, float value) {
+        uintptr_t info = HealthInfo(pawn);
+        if (!info)
+            return false;
+        const uintptr_t hpOff = FieldAt("AttackableTargetInfo::m_Health");
+        const uintptr_t maxOff = FieldAt("AttackableTargetInfo::m_MaxHealth");
+        float maxHp = *(float *) (info + maxOff);
+        if (!(maxHp > 0.0f) || maxHp >= 1000000.0f)
+            return false;
+        if (value < 0.0f) value = 0.0f;
+        if (value > maxHp) value = maxHp;
+        *(float *) (info + hpOff) = value;
+        return true;
+    }
+
+    // Full heal: cur = max. Used by the HEAL button and by god mode.
+    bool Heal(uintptr_t pawn) {
+        return WriteHealth(pawn, 1.0e30f);   // clamped to max inside WriteHealth
+    }
+
+    // Account id of a pawn through PlayerInfo::get_PlayerID, or 0 when the
+    // getter or the PlayerInfo field is unresolved or does not validate.
+    unsigned long long PlayerId(uintptr_t pawn) {
+        if (!pawn)
+            return 0;
+        const uintptr_t infoOff = FieldAt("Pawn::m_PlayerInfo");
+        auto getPlayerId = (unsigned long long (*)(uintptr_t)) MethodAt("PlayerInfo::get_PlayerID");
+        if (!infoOff || !getPlayerId)
+            return 0;
+        auto info = *(uintptr_t *) (pawn + infoOff);
+        if (!info || !Tools::IsPtrValid((void *) info))
+            return 0;
+        return getPlayerId(info);
+    }
+}
+
 // ================================================================================================================================ //
 void native_onCanvasDraw(JNIEnv *env, jobject obj, jobject canvas, int screenWidth, int screenHeight, float screenDensity) {
     static Canvas *m_Canvas = 0;
@@ -842,6 +948,12 @@ void *Main_Thread(void *) {
                 auto Gameplay_get_LocalPawn = (uintptr_t (*)()) (MethodAt("Gameplay::get_LocalPawn"));
                 auto LocalPawn = Gameplay_get_LocalPawn ? Gameplay_get_LocalPawn() : (uintptr_t) 0;
                 if (LocalPawn && Tools::IsPtrValid((void *) LocalPawn)) {
+                    // Memory page: god mode re-applies full health on every
+                    // worker tick while the switch is on. Switching it off
+                    // simply stops the writes - no other state to unwind.
+                    if (g_cfg.mem_godmode.load())
+                        MemOps::Heal(LocalPawn);
+
                     if (g_cfg.aim_aimbot.load()) {
                         bool bTriggerReady = g_cfg.aim_trigger.load() == 0;
                         if (g_cfg.aim_trigger.load() == 1) {

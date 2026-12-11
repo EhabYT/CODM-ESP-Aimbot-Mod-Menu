@@ -143,6 +143,23 @@ public:
         return true;
     }
 
+    // The fault guard as seen from outside: diagHandler (Main.cpp) asks
+    // GuardActive() FIRST, before logging anything, and calls GuardJump() when
+    // the fault belongs to a guarded section of THIS thread. The guard
+    // therefore recovers through whichever handler is actually installed -
+    // the diagnostic handler, or, in the rare gap, through the chain - and no
+    // longer installs or restores any disposition itself. Per scope
+    // install/restore used to race across threads and with the diagnostic
+    // watchdog; a thread could be left scanning with a handler that swallowed
+    // its faults, and then re-executed the faulting instruction forever (the
+    // log filled with identical fault records and the resolve loop never
+    // returned from its scan).
+    static bool GuardActive() { return s_guardActive != 0; }
+    static void GuardJump() {
+        s_guardActive = 0;
+        siglongjmp(s_guardBuf, 1);
+    }
+
     const char *LastError() const { return m_error; }
 
 private:
@@ -156,14 +173,21 @@ private:
     // Fault guard (per thread).
     static thread_local sigjmp_buf s_guardBuf;
     static thread_local volatile sig_atomic_t s_guardActive;
-    static void GuardHandler(int sig, siginfo_t *si, void *ctx);
+    // Marks the guarded region in the source; it deliberately does NOT touch
+    // any signal disposition (see GuardActive/GuardJump above).
     struct GuardScope {
-        struct sigaction prevSegv, prevBus;
-        GuardScope();
-        ~GuardScope();
+        GuardScope() = default;
+        ~GuardScope() = default;
     };
 
     static void *WordAt(Il2CppClassHead *klass, int offset);
+    // One-shot raw dump of a class object: the reason a lookup failed has to
+    // be visible in the log of a live run.
+    void DumpClass(Il2CppClassHead *klass, const char *reason);
+    // One-shot hunt for every word in memory that holds the name pointer of
+    // one type, with the words around it: shows how the runtime really lays
+    // the class object out when the pair scan finds nothing.
+    void HuntClass(const std::string &key, const char *np, const char *nsp);
     int DiscoverFieldsOffset(Il2CppClassHead *klass, const char *probeField, int *mode);
     int DiscoverMethodsOffset(Il2CppClassHead *klass, const char *probeMethod, int *mode);
     bool IsCodeAddress(const void *p) const;
@@ -182,6 +206,14 @@ private:
     bool BuildTypedefs();
     void ScanClasses();
 
+    // One located copy of global-metadata.dat: the runtime may map the file
+    // more than once, and the class objects point at one of the copies. The
+    // lookup therefore never compares pointers across copies - the scan maps
+    // the pair of a copy back to the type key with m_pairKeys.
+    struct MetaCopy {
+        const char *base;
+        uint32_t strOff, strCnt;
+    };
     void *m_base = nullptr;
     void **m_types = nullptr;
     int32_t m_typesCount = 0;
@@ -193,22 +225,31 @@ private:
     const char *m_meta = nullptr;
     uint32_t m_metaStrOff = 0, m_metaStrCnt = 0;
     uint32_t m_metaTdOff = 0, m_metaTdCnt = 0;
+    std::vector<MetaCopy> m_copies;
     const char *m_error = "";
     std::map<uintptr_t, Layout> m_layouts;
+    // Type key ("namespace|name") -> class object, filled by the class scan.
+    std::map<std::string, Il2CppClassHead *> m_klasses;
+    // The lookup result of FindClass, kept so a resolved class costs one map
+    // hit on the draw thread.
     std::map<std::string, Il2CppClassHead *> m_classes;
     // (namespace|name) -> name/namespace pointer pair of the string heap.
     std::map<std::string, std::pair<const char *, const char *>> m_typedefs;
+    // The same pointer pair -> type key, for every located copy: this is what
+    // lets the class scan turn a pair found in memory into a type key without
+    // caring which copy of the file the runtime used.
+    std::map<std::pair<const char *, const char *>, std::string> m_pairKeys;
     // Classes that are not type definitions of this metadata file: a miss
     // that repeating lookups can never change.
     std::set<std::string> m_unknownClasses;
     // Every (name, namespace) pointer pair of the type definitions: the class
     // scan only accepts a candidate whose pair is one of these.
     std::set<std::pair<const char *, const char *>> m_tdPairs;
-    // (name, namespace) pointer pair -> class object.
-    std::map<std::pair<const char *, const char *>, Il2CppClassHead *> m_klasses;
     // Milliseconds timestamps that throttle the retries: the resolve loop
     // asks again every five seconds, so a failed metadata locate or a class
     // the runtime has not created yet must not trigger a full scan per call.
     long long m_metaMs = 0;
     long long m_scanMs = 0;
+    // Address a faulted class scan has to resume behind (0 = from the start).
+    uintptr_t m_scanFrom = 0;
 };
